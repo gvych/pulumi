@@ -84,3 +84,39 @@ All commands assume you're at the repo root.
 - `pkg/codegen/schema/pulumi.json` → `mise exec -- make lint_pulumi_json`
 
 See subdirectory `AGENTS.md` files (`pkg/`, `sdk/nodejs/`, `sdk/python/`, `sdk/go/`) for package-specific instructions.
+
+## Cursor Cloud specific instructions
+
+### Environment overview
+
+mise is pre-installed at `/home/ubuntu/.local/bin/mise` and all tool versions from `.mise.toml` are pre-installed. The update script runs `mise install` and `mise exec -- make ensure` on startup, so dependencies are always fresh.
+
+### Running commands
+
+All `make` commands must be prefixed with `mise exec --` (e.g. `mise exec -- make build`). This ensures the correct Go, Node, Python, and other tool versions are used. The repo root is `/workspace`.
+
+### Running the Pulumi CLI (hello world / smoke test)
+
+Built binaries are in `/workspace/bin/`. To use the CLI for local testing without a Pulumi Cloud account:
+
+```sh
+export GOROOT="/home/ubuntu/.local/share/mise/installs/go/1.25.10"
+export PATH="/workspace/bin:$(mise exec -- bash -c 'echo $PATH')"
+export PULUMI_BACKEND_URL="file:///tmp/pulumi-state"
+export PULUMI_CONFIG_PASSPHRASE="test"
+mkdir -p /tmp/pulumi-state
+pulumi new go --name test --stack dev --yes --non-interactive
+pulumi up --stack dev --yes --non-interactive
+```
+
+The language host processes (e.g. `pulumi-language-go`) inherit `PATH`, so the mise-managed Go/Node/Python must be on `PATH` — not just the system versions. Setting `GOROOT` explicitly avoids the system Go 1.22 trying (and failing) to download Go 1.25 toolchain.
+
+### Known test caveats
+
+- Some `pkg/cmd/pulumi/convert` and `pkg/cmd/pulumi/newcmd` tests require external language plugins (e.g. `pulumi-language-yaml`) not built from this repo. These failures are expected in a local-only environment.
+- Node.js SDK analyzer tests (`tests/provider/experimental/analyzer.spec.ts`) require `yarn link @pulumi/pulumi` which is set up by `make install` in `sdk/nodejs/`, not by `make build` alone.
+- `make test_fast` at the root level downloads external provider schemas (AWS, Azure, Kubernetes, etc.) from GitHub. This can be slow on first run.
+
+### No external services needed
+
+This is a pure CLI/SDK project. Tests default to a local file-system backend (`file://`). No databases, Docker containers, or cloud credentials are required for core development. Integration tests that require `PULUMI_ACCESS_TOKEN` or cloud provider credentials are skipped when those env vars are absent.
