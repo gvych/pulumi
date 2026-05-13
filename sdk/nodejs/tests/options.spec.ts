@@ -255,5 +255,16 @@ describe("options", () => {
                 assert.deepStrictEqual(result.envVarMappings, { VAR_B: "TARGET_B" });
             });
         });
+
+        describe("hooks", () => {
+            it("merges afterRefresh hooks", async () => {
+                const a = () => undefined;
+                const b = () => undefined;
+
+                const result = mergeOptions({ hooks: { afterRefresh: [a] } }, { hooks: { afterRefresh: [b] } });
+
+                assert.deepStrictEqual(result.hooks?.afterRefresh, [a, b]);
+            });
+        });
     });
 });

@@ -1130,6 +1130,7 @@ export interface ResourceHookOptions {
  * | after_update  | ✓          | ✓          | ✓           | ✓           |
  * | before_delete | ✓          |            | ✓           |             |
  * | after_delete  | ✓          |            | ✓           |             |
+ * | after_refresh | ✓          | ✓          | ✓           | ✓           |
  */
 export interface ResourceHookArgs {
     /**
@@ -1277,6 +1278,9 @@ export class ErrorHook {
  * When running `pulumi destroy`, `before_delete` and `after_delete` resource
  * hooks require the operation to run with `--run-program`, to ensure that the
  * program which defines the hooks is available.
+ *
+ * When running `pulumi refresh`, `after_refresh` resource hooks require
+ * `--run-program` for the same reason.
  */
 export interface ResourceHookBinding {
     /**
@@ -1313,6 +1317,12 @@ export interface ResourceHookBinding {
      * deleted.
      */
     afterDelete?: Array<ResourceHook>;
+    /**
+     * Hooks to be invoked after the resource is refreshed.
+     *
+     * Note that refresh hooks require refresh operations to run with `--run-program`.
+     */
+    afterRefresh?: Array<ResourceHookFunction | ResourceHook>;
     /**
      * Hooks to be invoked when an operation fails and is retryable.
      *
@@ -1712,6 +1722,7 @@ export function mergeOptions(opts1: ResourceOptions | undefined, opts2: Resource
             "afterUpdate",
             "beforeDelete",
             "afterDelete",
+            "afterRefresh",
         ] as const;
         for (const hookType of hookTypes) {
             const destHooks = dest?.hooks?.[hookType];

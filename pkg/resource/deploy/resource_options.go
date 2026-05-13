@@ -82,6 +82,7 @@ func hookBindingsToProto(
 		AfterUpdate:  append([]string(nil), bindings[resource.AfterUpdate]...),
 		BeforeDelete: append([]string(nil), bindings[resource.BeforeDelete]...),
 		AfterDelete:  append([]string(nil), bindings[resource.AfterDelete]...),
+		AfterRefresh: append([]string(nil), bindings[resource.AfterRefresh]...),
 		OnError:      append([]string(nil), bindings[resource.OnError]...),
 	}
 }

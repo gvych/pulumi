@@ -32,6 +32,7 @@ import (
 	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/contract"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/logging"
+	pulumirpc "github.com/pulumi/pulumi/sdk/v3/proto/go"
 )
 
 // StepCompleteFunc is the type of functions returned from Step.Apply. These
@@ -1671,6 +1672,36 @@ func (s *RefreshStep) Apply() (resource.Status, StepCompleteFunc, error) {
 		}
 	} else {
 		s.isDeleted = true
+	}
+
+	if s.deployment.opts != nil && s.deployment.opts.RefreshProgram && s.cts != nil {
+		var newOptions *pulumirpc.ResourceOptions
+		var newInputs, newOutputs resource.PropertyMap
+		if !s.isDeleted {
+			newOptions = resourceOptionsFromState(s.new)
+			newInputs = s.new.Inputs
+			newOutputs = s.new.Outputs
+		}
+
+		if err := s.Deployment().RunHooks(
+			s.new.ResourceHooks[resource.AfterRefresh],
+			resource.AfterRefresh,
+			resourceID,
+			s.URN(),
+			s.URN().Name(),
+			s.Type(),
+			resourceOptionsFromState(s.old),
+			newOptions,
+			newInputs,
+			s.old.Inputs,
+			newOutputs,
+			s.old.Outputs,
+		); err != nil {
+			if s.cts != nil {
+				s.cts.MustReject(err)
+			}
+			return refreshed.Status, nil, err
+		}
 	}
 
 	complete := func() {

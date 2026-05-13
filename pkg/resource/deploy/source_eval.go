@@ -2762,6 +2762,7 @@ func (rm *resmon) RegisterResource(ctx context.Context,
 		resource.AfterUpdate,
 		resource.BeforeDelete,
 		resource.AfterDelete,
+		resource.AfterRefresh,
 		resource.OnError,
 	} {
 		names := getHookNames(hookType)

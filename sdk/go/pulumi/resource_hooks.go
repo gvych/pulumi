@@ -39,6 +39,7 @@ func marshalResourceHooks(
 		"AfterUpdate",
 		"BeforeDelete",
 		"AfterDelete",
+		"AfterRefresh",
 		"OnError",
 	}
 	for _, fieldName := range hookFieldNames {
