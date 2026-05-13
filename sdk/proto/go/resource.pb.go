@@ -2831,6 +2831,7 @@ type RegisterResourceRequest_ResourceHooksBinding struct {
 	BeforeDelete  []string               `protobuf:"bytes,5,rep,name=before_delete,json=beforeDelete,proto3" json:"before_delete,omitempty"`
 	AfterDelete   []string               `protobuf:"bytes,6,rep,name=after_delete,json=afterDelete,proto3" json:"after_delete,omitempty"`
 	OnError       []string               `protobuf:"bytes,7,rep,name=on_error,json=onError,proto3" json:"on_error,omitempty"`
+	AfterRefresh  []string               `protobuf:"bytes,8,rep,name=after_refresh,json=afterRefresh,proto3" json:"after_refresh,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2910,6 +2911,13 @@ func (x *RegisterResourceRequest_ResourceHooksBinding) GetAfterDelete() []string
 func (x *RegisterResourceRequest_ResourceHooksBinding) GetOnError() []string {
 	if x != nil {
 		return x.OnError
+	}
+	return nil
+}
+
+func (x *RegisterResourceRequest_ResourceHooksBinding) GetAfterRefresh() []string {
+	if x != nil {
+		return x.AfterRefresh
 	}
 	return nil
 }
@@ -3059,7 +3067,7 @@ const file_pulumi_resource_proto_rawDesc = "" +
 	"\x03urn\x18\x01 \x01(\tR\x03urn\x127\n" +
 	"\n" +
 	"properties\x18\x02 \x01(\v2\x17.google.protobuf.StructR\n" +
-	"properties\"\xbd\x15\n" +
+	"properties\"\xe2\x15\n" +
 	"\x17RegisterResourceRequest\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\tR\x04type\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n" +
@@ -3124,7 +3132,7 @@ const file_pulumi_resource_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aB\n" +
 	"\x14PluginChecksumsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\x1a\x89\x02\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\x1a\xae\x02\n" +
 	"\x14ResourceHooksBinding\x12#\n" +
 	"\rbefore_create\x18\x01 \x03(\tR\fbeforeCreate\x12!\n" +
 	"\fafter_create\x18\x02 \x03(\tR\vafterCreate\x12#\n" +
@@ -3132,7 +3140,8 @@ const file_pulumi_resource_proto_rawDesc = "" +
 	"\fafter_update\x18\x04 \x03(\tR\vafterUpdate\x12#\n" +
 	"\rbefore_delete\x18\x05 \x03(\tR\fbeforeDelete\x12!\n" +
 	"\fafter_delete\x18\x06 \x03(\tR\vafterDelete\x12\x19\n" +
-	"\bon_error\x18\a \x03(\tR\aonError\x1aA\n" +
+	"\bon_error\x18\a \x03(\tR\aonError\x12#\n" +
+	"\rafter_refresh\x18\b \x03(\tR\fafterRefresh\x1aA\n" +
 	"\x13EnvVarMappingsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\n" +

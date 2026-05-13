@@ -3218,7 +3218,7 @@ proto.pulumirpc.RegisterResourceRequest.CustomTimeouts.prototype.setDelete = fun
  * @private {!Array<number>}
  * @const
  */
-proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.repeatedFields_ = [1,2,3,4,5,6,7];
+proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.repeatedFields_ = [1,2,3,4,5,6,7,8];
 
 
 
@@ -3257,7 +3257,8 @@ beforeUpdateList: (f = jspb.Message.getRepeatedField(msg, 3)) == null ? undefine
 afterUpdateList: (f = jspb.Message.getRepeatedField(msg, 4)) == null ? undefined : f,
 beforeDeleteList: (f = jspb.Message.getRepeatedField(msg, 5)) == null ? undefined : f,
 afterDeleteList: (f = jspb.Message.getRepeatedField(msg, 6)) == null ? undefined : f,
-onErrorList: (f = jspb.Message.getRepeatedField(msg, 7)) == null ? undefined : f
+onErrorList: (f = jspb.Message.getRepeatedField(msg, 7)) == null ? undefined : f,
+afterRefreshList: (f = jspb.Message.getRepeatedField(msg, 8)) == null ? undefined : f
   };
 
   if (includeInstance) {
@@ -3321,6 +3322,10 @@ proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.deserializeBinaryFr
     case 7:
       var value = /** @type {string} */ (reader.readString());
       msg.addOnError(value);
+      break;
+    case 8:
+      var value = /** @type {string} */ (reader.readString());
+      msg.addAfterRefresh(value);
       break;
     default:
       reader.skipField();
@@ -3397,6 +3402,13 @@ proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.serializeBinaryToWr
   if (f.length > 0) {
     writer.writeRepeatedString(
       7,
+      f
+    );
+  }
+  f = message.getAfterRefreshList();
+  if (f.length > 0) {
+    writer.writeRepeatedString(
+      8,
       f
     );
   }
@@ -3659,6 +3671,43 @@ proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.prototype.addOnErro
  */
 proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.prototype.clearOnErrorList = function() {
   return this.setOnErrorList([]);
+};
+
+
+/**
+ * repeated string after_refresh = 8;
+ * @return {!Array<string>}
+ */
+proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.prototype.getAfterRefreshList = function() {
+  return /** @type {!Array<string>} */ (jspb.Message.getRepeatedField(this, 8));
+};
+
+
+/**
+ * @param {!Array<string>} value
+ * @return {!proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding} returns this
+ */
+proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.prototype.setAfterRefreshList = function(value) {
+  return jspb.Message.setField(this, 8, value || []);
+};
+
+
+/**
+ * @param {string} value
+ * @param {number=} opt_index
+ * @return {!proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding} returns this
+ */
+proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.prototype.addAfterRefresh = function(value, opt_index) {
+  return jspb.Message.addToRepeatedField(this, 8, value, opt_index);
+};
+
+
+/**
+ * Clears the list making it empty but non-null.
+ * @return {!proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding} returns this
+ */
+proto.pulumirpc.RegisterResourceRequest.ResourceHooksBinding.prototype.clearAfterRefreshList = function() {
+  return this.setAfterRefreshList([]);
 };
 
 

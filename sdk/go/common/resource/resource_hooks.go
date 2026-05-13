@@ -25,6 +25,7 @@ const (
 	BeforeDelete HookType = "BeforeDelete"
 	AfterDelete  HookType = "AfterDelete"
 	OnError      HookType = "OnError"
+	AfterRefresh HookType = "AfterRefresh"
 )
 
 func IsBeforeHook(hookType HookType) bool {
@@ -32,7 +33,7 @@ func IsBeforeHook(hookType HookType) bool {
 }
 
 func IsAfterHook(hookType HookType) bool {
-	return hookType == AfterCreate || hookType == AfterUpdate || hookType == AfterDelete
+	return hookType == AfterCreate || hookType == AfterUpdate || hookType == AfterDelete || hookType == AfterRefresh
 }
 
 func IsErrorHook(hookType HookType) bool {

@@ -277,7 +277,7 @@ type Resource interface {
 	keepDependency() bool
 }
 
-var _ internal.Resource = (Resource)(nil)
+var _ internal.Resource = Resource(nil)
 
 // CustomResource is a cloud resource whose create, read, update, and delete (CRUD) operations are managed by performing
 // external operations on some physical entity.  The engine understands how to diff and perform partial updates of them,
@@ -346,6 +346,7 @@ type ResourceHookOptions struct {
 // | after_update  | ✓          | ✓          | ✓           | ✓           |
 // | before_delete | ✓          |            | ✓           |             |
 // | after_delete  | ✓          |            | ✓           |             |
+// | after_refresh | ✓          | ✓          | ✓           | ✓           |
 type ResourceHookArgs struct {
 	URN        URN                  // The URN of the resource that triggered the hook.
 	ID         ID                   // The ID of the resource that triggered the hook.
@@ -414,6 +415,9 @@ type ErrorHook struct {
 // When running `pulumi destroy`, `before_delete` and `after_delete` resource
 // hooks require the operation to run with `--run-program`, to ensure that the
 // program which defines the hooks is available.
+//
+// When running `pulumi refresh`, `after_refresh` resource hooks require
+// `--run-program` for the same reason.
 type ResourceHookBinding struct {
 	BeforeCreate []*ResourceHook // Hooks to be invoked before the resource is created.
 	AfterCreate  []*ResourceHook // Hooks to be invoked after the resource is created.
@@ -429,6 +433,11 @@ type ResourceHookBinding struct {
 	// Note that delete hooks require that destroy operations are run with
 	// `--run-program`.
 	AfterDelete []*ResourceHook
+	// Hooks to be invoked after the resource is refreshed.
+	//
+	// Note that refresh hooks require refresh operations to run with
+	// `--run-program`.
+	AfterRefresh []*ResourceHook
 	// Hooks to be invoked when an operation fails and is retryable.
 	OnError []*ErrorHook
 }
@@ -865,7 +874,7 @@ func DependsOn(o []Resource) ResourceOrInvokeOption {
 // resources.
 type resourceDependencySet []Resource
 
-var _ dependencySet = (resourceDependencySet)(nil)
+var _ dependencySet = resourceDependencySet(nil)
 
 func (rs resourceDependencySet) addDeps(ctx context.Context, deps map[URN]Resource, from Resource) error {
 	for _, r := range rs {
@@ -985,6 +994,7 @@ func ResourceHooks(hooks *ResourceHookBinding) ResourceOption {
 		ro.Hooks.AfterUpdate = append(ro.Hooks.AfterUpdate, hooks.AfterUpdate...)
 		ro.Hooks.BeforeDelete = append(ro.Hooks.BeforeDelete, hooks.BeforeDelete...)
 		ro.Hooks.AfterDelete = append(ro.Hooks.AfterDelete, hooks.AfterDelete...)
+		ro.Hooks.AfterRefresh = append(ro.Hooks.AfterRefresh, hooks.AfterRefresh...)
 		ro.Hooks.OnError = append(ro.Hooks.OnError, hooks.OnError...)
 	})
 }

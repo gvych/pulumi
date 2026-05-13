@@ -1186,6 +1186,7 @@ message ConstructRequest {
         repeated string before_delete = 5;
         repeated string after_delete = 6;
         repeated string on_error = 7;
+        repeated string after_refresh = 8;
     }
     optional ResourceHooksBinding resource_hooks = 26;
 
