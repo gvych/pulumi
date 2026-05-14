@@ -92,5 +92,6 @@ def _binding_from_proto(
         after_update=list(map(StubResourceHook, protoBinding.after_update)),
         before_delete=list(map(StubResourceHook, protoBinding.before_delete)),
         after_delete=list(map(StubResourceHook, protoBinding.after_delete)),
+        after_refresh=list(map(StubResourceHook, protoBinding.after_refresh)),
         on_error=list(map(StubErrorHook, protoBinding.on_error)),
     )

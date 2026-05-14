@@ -1372,6 +1372,7 @@ async def _prepare_resource_hooks(
         "after_update",
         "before_delete",
         "after_delete",
+        "after_refresh",
     ]:
         hooks_for_type: list[Union[ResourceHook, ResourceHookFunction]] = getattr(
             hooks, hook_type, []

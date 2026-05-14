@@ -1715,13 +1715,16 @@ func (i *Interpreter) registerResourceWith(
 						binding.BeforeDelete = append(binding.BeforeDelete, hookNames...)
 					case "afterDelete":
 						binding.AfterDelete = append(binding.AfterDelete, hookNames...)
+					case "afterRefresh":
+						binding.AfterRefresh = append(binding.AfterRefresh, hookNames...)
 					default:
 						return cty.NilVal, fmt.Errorf("invalid hook type: %s", hookType)
 					}
 				}
 				if len(binding.BeforeCreate)+len(binding.AfterCreate)+
 					len(binding.BeforeUpdate)+len(binding.AfterUpdate)+
-					len(binding.BeforeDelete)+len(binding.AfterDelete) > 0 {
+					len(binding.BeforeDelete)+len(binding.AfterDelete)+
+					len(binding.AfterRefresh) > 0 {
 					request.Hooks = binding
 				}
 			}

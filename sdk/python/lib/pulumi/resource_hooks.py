@@ -307,6 +307,8 @@ class ResourceHookBinding:
     :class:`ResourceHookFunction`. This is because the engine needs to be able to identify a hook when a resource is
     deleted.
     """
+    after_refresh: Optional[list[Union[ResourceHook, ResourceHookFunction]]]
+    """Hooks to be invoked after the resource is refreshed when the deployment runs the program (for example ``pulumi up --refresh``)."""
     on_error: Optional[list["ErrorHook"]]
     """Hooks to be invoked when a resource operation fails. Return True to retry, False to not retry."""
 
@@ -318,6 +320,7 @@ class ResourceHookBinding:
         after_update: Optional[list[Union[ResourceHook, ResourceHookFunction]]] = None,
         before_delete: Optional[list[ResourceHook]] = None,
         after_delete: Optional[list[ResourceHook]] = None,
+        after_refresh: Optional[list[Union[ResourceHook, ResourceHookFunction]]] = None,
         on_error: Optional[list["ErrorHook"]] = None,
     ):
         self.before_create = before_create
@@ -326,6 +329,7 @@ class ResourceHookBinding:
         self.after_update = after_update
         self.before_delete = before_delete
         self.after_delete = after_delete
+        self.after_refresh = after_refresh
         self.on_error = on_error
 
     def __repr__(self):
@@ -336,6 +340,7 @@ class ResourceHookBinding:
             + f"after_update={self.after_update}, "
             + f"before_delete={self.before_delete}, "
             + f"after_delete={self.after_delete}, "
+            + f"after_refresh={self.after_refresh}, "
             + f"on_error={self.on_error})"
         )
 
@@ -367,6 +372,7 @@ class ResourceHookBinding:
         dest.after_update = _merge_lists(dest.after_update, source.after_update)
         dest.before_delete = _merge_lists(dest.before_delete, source.before_delete)
         dest.after_delete = _merge_lists(dest.after_delete, source.after_delete)
+        dest.after_refresh = _merge_lists(dest.after_refresh, source.after_refresh)
         dest.on_error = _merge_lists(dest.on_error, source.on_error)
 
         return dest

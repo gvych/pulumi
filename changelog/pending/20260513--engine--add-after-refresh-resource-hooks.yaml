@@ -2,3 +2,6 @@ changes:
 - type: feat
   scope: engine
   description: Add an after refresh resource hook for program-run refreshes
+- type: fix
+  scope: sdk/python
+  description: Accept after refresh resource hooks in Python ResourceHookBinding and monitor serialization
