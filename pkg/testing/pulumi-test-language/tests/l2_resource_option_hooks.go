@@ -34,6 +34,7 @@ func init() {
 				Config: config.Map{
 					config.MustMakeKey("l2-resource-option-hooks", "hookTestFile"):    config.NewValue("hook-test.txt"),
 					config.MustMakeKey("l2-resource-option-hooks", "hookPreviewFile"): config.NewValue("hook-preview.txt"),
+					config.MustMakeKey("l2-resource-option-hooks", "hookRefreshFile"): config.NewValue("hook-refresh.txt"),
 				},
 				// During preview, only the hook with onDryRun=true should run.
 				AssertPreview: func(l *L, res AssertPreviewArgs) {
@@ -52,6 +53,11 @@ func init() {
 					_, err = os.Stat(testFile)
 					require.Error(l, err,
 						"expected non-preview hook NOT to have created file during preview at %s", testFile)
+
+					refreshFile := filepath.Join(res.ProjectDirectory, "hook-refresh.txt")
+					_, err = os.Stat(refreshFile)
+					require.Error(l, err,
+						"expected afterRefresh hook NOT to have created file during preview at %s", refreshFile)
 				},
 				Assert: func(l *L, res AssertArgs) {
 					RequireStackResource(l, res.Err, res.Changes)
@@ -67,6 +73,20 @@ func init() {
 					_, err = os.Stat(previewFile)
 					require.NoError(l, err,
 						"expected onDryRun hook to have created file during update at %s", previewFile)
+
+					refreshFile := filepath.Join(res.ProjectDirectory, "hook-refresh.txt")
+					_, err = os.Stat(refreshFile)
+					require.Error(l, err,
+						"expected afterRefresh hook NOT to have created file during update at %s", refreshFile)
+				},
+				RefreshAfterUpdate: true,
+				AssertRefresh: func(l *L, res AssertArgs) {
+					require.NoError(l, res.Err, "expected refresh to succeed")
+
+					refreshFile := filepath.Join(res.ProjectDirectory, "hook-refresh.txt")
+					_, err := os.Stat(refreshFile)
+					require.NoError(l, err,
+						"expected afterRefresh hook to have created file during refresh at %s", refreshFile)
 				},
 			},
 		},

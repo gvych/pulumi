@@ -1,0 +1,16 @@
+<{%fg 13%}><{%bold%}>View Live: <{%underline%}><{%fg 12%}>link<{%reset%}>
+
+<{%reset%}>Configuration:<{%reset%}>
+
+ <{%bold%}><{%reset%}>  <{%reset%}> urn:pulumi:dev::proj::pkgA:m:typA::resA <{%bold%}><{%reset%}><{%reset%}> after hook "badAfterRefresh" failed: bad after refresh
+ <{%reset%}>  <{%reset%}> urn:pulumi:dev::proj::pkgA:m:typA::resA <{%reset%}><{%reset%}> 1 <{%fg 3%}>warning<{%reset%}>
+ <{%reset%}>  <{%reset%}> urn:pulumi:stack::project::pulumi:pulumi:Stack::project-stack <{%reset%}><{%reset%}> 
+<{%fg 13%}><{%bold%}>Diagnostics:<{%reset%}>
+  <{%fg 12%}>urn:pulumi:dev::proj::pkgA:m:typA::resA:<{%reset%}>
+    after hook "badAfterRefresh" failed: bad after refresh
+
+<{%fg 13%}><{%bold%}>Resources:<{%reset%}>
+    1 unchanged
+
+<{%fg 13%}><{%bold%}>Duration:<{%reset%}> 1s
+

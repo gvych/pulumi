@@ -1308,13 +1308,15 @@ func (i *Interpreter) registerResourceWith(
 			if !envVars.IsNull() && !envVars.IsComputed() {
 				if !envVars.IsObject() {
 					return cty.NilVal, errors.New(
-						"envVarMappings must be an object mapping environment variable names to input property keys")
+						"envVarMappings must be an object mapping environment variable names to input property keys",
+					)
 				}
 				envVarMappings := map[string]string{}
 				for envVar, propKey := range envVars.ObjectValue() {
 					if propKey.IsNull() || propKey.IsComputed() || !propKey.IsString() {
 						return cty.NilVal, errors.New(
-							"envVarMappings must be an object mapping environment variable names to input property keys")
+							"envVarMappings must be an object mapping environment variable names to input property keys",
+						)
 					}
 					envVarMappings[string(envVar)] = propKey.StringValue()
 				}
@@ -1440,7 +1442,8 @@ func (i *Interpreter) registerResourceWith(
 				return cty.NilVal, diags
 			}
 			request.ReplacementTrigger, err = plugin.MarshalPropertyValue(
-				"replacementTrigger", replacement, marshalOpts)
+				"replacementTrigger", replacement, marshalOpts,
+			)
 			if err != nil {
 				return cty.NilVal, err
 			}
@@ -1640,7 +1643,8 @@ func (i *Interpreter) registerResourceWith(
 					}
 				} else {
 					return cty.NilVal, errors.New(
-						"providers must be an array of provider objects or a map of provider name to provider objects")
+						"providers must be an array of provider objects or a map of provider name to provider objects",
+					)
 				}
 				request.Providers = psopt
 			}
@@ -1715,13 +1719,16 @@ func (i *Interpreter) registerResourceWith(
 						binding.BeforeDelete = append(binding.BeforeDelete, hookNames...)
 					case "afterDelete":
 						binding.AfterDelete = append(binding.AfterDelete, hookNames...)
+					case "afterRefresh":
+						binding.AfterRefresh = append(binding.AfterRefresh, hookNames...)
 					default:
 						return cty.NilVal, fmt.Errorf("invalid hook type: %s", hookType)
 					}
 				}
 				if len(binding.BeforeCreate)+len(binding.AfterCreate)+
 					len(binding.BeforeUpdate)+len(binding.AfterUpdate)+
-					len(binding.BeforeDelete)+len(binding.AfterDelete) > 0 {
+					len(binding.BeforeDelete)+len(binding.AfterDelete)+
+					len(binding.AfterRefresh) > 0 {
 					request.Hooks = binding
 				}
 			}
@@ -1733,7 +1740,8 @@ func (i *Interpreter) registerResourceWith(
 		schemaReplaceOnChanges, _ := schemaResource.ReplaceOnChanges()
 		request.ReplaceOnChanges = append(
 			request.ReplaceOnChanges,
-			schema.PropertyListJoinToString(schemaReplaceOnChanges, func(s string) string { return s })...)
+			schema.PropertyListJoinToString(schemaReplaceOnChanges, func(s string) string { return s })...,
+		)
 	}
 
 	// Default parent to the stack if not specified

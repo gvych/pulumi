@@ -216,7 +216,7 @@ type TestingT interface {
 
 var (
 	_ TestingT         = (*L)(nil)
-	_ require.TestingT = (TestingT)(nil) // ensure testify compatibility
+	_ require.TestingT = TestingT(nil) // ensure testify compatibility
 )
 
 type LanguageTest struct {
@@ -272,4 +272,10 @@ type TestRun struct {
 	PolicyPacks map[string]map[string]any
 	// StackTags is a map of stack tags to apply to the stack for this test.
 	StackTags map[apitype.StackTagName]string
+
+	// RefreshAfterUpdate runs a program-driven stack refresh after a successful update.
+	// AssertRefresh is required when this is true.
+	RefreshAfterUpdate bool
+	// AssertRefresh runs after RefreshAfterUpdate completes; Snap reflects post-refresh state.
+	AssertRefresh func(*L, AssertArgs)
 }

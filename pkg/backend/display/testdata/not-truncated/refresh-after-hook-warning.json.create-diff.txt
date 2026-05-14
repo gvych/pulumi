@@ -1,0 +1,2 @@
+Configuration:
+after hook "badAfterRefresh" failed: bad after refresh

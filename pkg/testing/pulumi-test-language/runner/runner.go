@@ -546,7 +546,8 @@ func (eng *languageTestServer) PrepareLanguageTests(
 	}
 
 	languageClient := plugin.NewLanguageRuntimeClient(
-		pctx, req.LanguagePluginName, pulumirpc.NewLanguageRuntimeClient(conn))
+		pctx, req.LanguagePluginName, pulumirpc.NewLanguageRuntimeClient(conn),
+	)
 
 	// Setup the artifacts directory
 	err = os.MkdirAll(filepath.Join(req.TemporaryDirectory, "artifacts"), 0o755)
@@ -557,7 +558,8 @@ func (eng *languageTestServer) PrepareLanguageTests(
 	var coreArtifact string
 	if req.CoreSdkDirectory != "" {
 		coreArtifact, err = languageClient.Pack(
-			req.CoreSdkDirectory, filepath.Join(req.TemporaryDirectory, "artifacts"))
+			req.CoreSdkDirectory, filepath.Join(req.TemporaryDirectory, "artifacts"),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("pack core SDK: %w", err)
 		}
@@ -705,7 +707,8 @@ func (eng *languageTestServer) RunLanguageTest(
 	// Start up a plugin context
 	pctx, err := plugin.NewContextWithRoot(
 		ctx, snk, snk, nil, token.TemporaryDirectory, token.TemporaryDirectory, nil, false, nil, nil, nil, nil,
-		nil, schema.NewLoaderServerFromHost)
+		nil, schema.NewLoaderServerFromHost,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("setup plugin context: %w", err)
 	}
@@ -721,7 +724,8 @@ func (eng *languageTestServer) RunLanguageTest(
 	}
 
 	languageClient := plugin.NewLanguageRuntimeClient(
-		pctx, token.LanguagePluginName, pulumirpc.NewLanguageRuntimeClient(conn))
+		pctx, token.LanguagePluginName, pulumirpc.NewLanguageRuntimeClient(conn),
+	)
 
 	// And now replace the context host with our own test host
 	host := &testHost{
@@ -952,7 +956,8 @@ func (eng *languageTestServer) RunLanguageTest(
 				}
 
 				diags, err := languageClient.GeneratePackage(
-					sdkTempDir, string(schemaBytes), nil, grpcServer.Addr(), localDependencies, false)
+					sdkTempDir, string(schemaBytes), nil, grpcServer.Addr(), localDependencies, false,
+				)
 				if err != nil {
 					return makeTestResponse(fmt.Sprintf("generate package %s: %v", pkg.Name, err)), nil
 				}
@@ -980,7 +985,8 @@ func (eng *languageTestServer) RunLanguageTest(
 				if len(validations) > 0 {
 					return makeTestResponse(
 						fmt.Sprintf("sdk snapshot validation for %s failed:\n%s",
-							pkg.Name, strings.Join(validations, "\n"))), nil
+							pkg.Name, strings.Join(validations, "\n")),
+					), nil
 				}
 
 				// Pack the SDK and add it to the artifact dependencies, we do this in the temporary directory so that
@@ -1012,7 +1018,8 @@ func (eng *languageTestServer) RunLanguageTest(
 				if len(validations) > 0 {
 					return makeTestResponse(
 						fmt.Sprintf("sdk post pack change validation for %s failed:\n%s",
-							pkg.Name, strings.Join(validations, "\n"))), nil
+							pkg.Name, strings.Join(validations, "\n")),
+					), nil
 				}
 
 				return nil, nil
@@ -1225,7 +1232,8 @@ func runLanguageTests(
 					}
 
 					diags, err := languageClient.GeneratePackage(
-						sdkTargetDir, string(schemaBytes), nil, grpcServer.Addr(), localDependencies, false)
+						sdkTargetDir, string(schemaBytes), nil, grpcServer.Addr(), localDependencies, false,
+					)
 					if err != nil {
 						return makeTestResponse(fmt.Sprintf("generate package %s: %v", pkg.Name, err)), nil
 					}
@@ -1246,7 +1254,8 @@ func runLanguageTests(
 				}
 			} else {
 				diagnostics, err = languageClient.GenerateProject(
-					sourceDir, projectDir, projectJSON, true, grpcServer.Addr(), localDependencies)
+					sourceDir, projectDir, projectJSON, true, grpcServer.Addr(), localDependencies,
+				)
 				if err != nil {
 					return makeTestResponse(fmt.Sprintf("generate project: %v", err)), nil
 				}
@@ -1300,7 +1309,8 @@ func runLanguageTests(
 			projectDir, /* rootDirectory */
 			pwd,        /* programDirectory */
 			main,
-			project.Runtime.Options())
+			project.Runtime.Options(),
+		)
 
 		resp := installDependencies(languageClient, programInfo, false /* isPlugin */)
 		if resp != nil {
@@ -1369,7 +1379,9 @@ func runLanguageTests(
 					return strings.ToLower(
 						strings.ReplaceAll(
 							strings.ReplaceAll(s, "_", ""),
-							"-", ""))
+							"-", "",
+						),
+					)
 				}
 
 				if strings.Contains(sanatize(actual.Name), sanatize(expectedDependency.Name)) {
@@ -1709,6 +1721,95 @@ func runLanguageTests(
 				Stderr:   stderr.String(),
 			}, nil
 		}
+
+		if run.RefreshAfterUpdate {
+			if run.AssertRefresh == nil {
+				return makeTestResponse("RefreshAfterUpdate requires AssertRefresh"), nil
+			}
+			if res == nil {
+				refreshEngineOpts := updateOptions
+				refreshEngineOpts.RefreshProgram = true
+
+				refreshBackendOpts := backend.UpdateOptions{
+					AutoApprove: true,
+					SkipPreview: true,
+					Display: backendDisplay.Options{
+						Color:  colors.Never,
+						Stdout: stdout,
+						Stderr: stderr,
+					},
+					Engine: refreshEngineOpts,
+				}
+
+				refreshOperation := backend.UpdateOperation{
+					Proj:               project,
+					Root:               projectDir,
+					Opts:               refreshBackendOpts,
+					M:                  &backend.UpdateMetadata{},
+					StackConfiguration: cfg,
+					SecretsManager:     sm,
+					SecretsProvider:    b64secrets.Base64SecretsProvider,
+					Scopes:             backend.CancellationScopes,
+				}
+
+				s, err = testBackend.GetStack(ctx, stackReference)
+				if err != nil {
+					return nil, fmt.Errorf("get stack before refresh: %w", err)
+				}
+
+				eventsCts = &promise.CompletionSource[[]engine.Event]{}
+				eventSink = make(chan engine.Event, 1)
+				go func() {
+					events := []engine.Event{}
+					for event := range eventSink {
+						events = append(events, event)
+					}
+					eventsCts.Fulfill(events)
+				}()
+				refChanges, refRes := backend.RefreshStack(ctx, s, refreshOperation)
+				close(eventSink)
+				events, err = eventsCts.Promise().Result(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("refresh events: %w", err)
+				}
+
+				var refSnap *deploy.Snapshot
+				if refRes == nil {
+					s, err = testBackend.GetStack(ctx, stackReference)
+					if err != nil {
+						return nil, fmt.Errorf("get stack after refresh: %w", err)
+					}
+					refSnap, err = s.Snapshot(ctx, b64secrets.Base64SecretsProvider)
+					if err != nil {
+						return nil, fmt.Errorf("snapshot after refresh: %w", err)
+					}
+				} else {
+					s, err = testBackend.GetStack(ctx, stackReference)
+					if err == nil {
+						refSnap, _ = s.Snapshot(ctx, b64secrets.Base64SecretsProvider)
+					}
+				}
+
+				result = tests.WithL(func(l *tests.L) {
+					run.AssertRefresh(l, tests.AssertArgs{
+						ProjectDirectory: projectDir,
+						Err:              refRes,
+						Snap:             refSnap,
+						Changes:          refChanges,
+						Events:           events,
+						SDKs:             sdks,
+					})
+				})
+				if result.Failed {
+					return &testingrpc.RunLanguageTestResponse{
+						Success:  !result.Failed,
+						Messages: result.Messages,
+						Stdout:   stdout.String(),
+						Stderr:   stderr.String(),
+					}, nil
+				}
+			}
+		}
 	}
 
 	return &testingrpc.RunLanguageTestResponse{
@@ -1827,7 +1928,8 @@ func (rtc roundTripClient) roundTrip(
 	defer func() { contract.IgnoreError(os.RemoveAll(tmpDir)) }()
 
 	diags, err := rtc.LanguageRuntime.GenerateProject(
-		sourceDirectory, tmpDir, project, strict, loaderTarget, localDependencies)
+		sourceDirectory, tmpDir, project, strict, loaderTarget, localDependencies,
+	)
 	if err != nil || diags.HasErrors() {
 		return "", diags, err
 	}

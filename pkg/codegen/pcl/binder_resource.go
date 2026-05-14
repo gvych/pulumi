@@ -639,7 +639,8 @@ func (b *binder) bindResourceTypes(ctx context.Context, node *Resource) hcl.Diag
 	}
 
 	res, resolvedToken, diagnostics := b.resolveSchemaResourceForBind(
-		ctx, token, tokenRange, true, true, makeResourceDynamic)
+		ctx, token, tokenRange, true, true, makeResourceDynamic,
+	)
 	if diagnostics.HasErrors() || res == nil {
 		return diagnostics
 	}
@@ -813,6 +814,7 @@ func bindResourceOptions(options *model.Block) (*ResourceOptions, hcl.Diagnostic
 					"beforeCreate", "afterCreate",
 					"beforeUpdate", "afterUpdate",
 					"beforeDelete", "afterDelete",
+					"afterRefresh",
 				}
 				obj, isObj := item.Value.(*model.ObjectConsExpression)
 				if !isObj {

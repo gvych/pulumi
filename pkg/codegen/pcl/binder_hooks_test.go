@@ -215,6 +215,53 @@ resource "example" "aws:ec2/vpc:Vpc" {
 	assert.Equal(t, expected, val)
 }
 
+// Test that options can bind afterRefresh hooks to a resource.
+func TestBindingHookOptionsAfterRefresh(t *testing.T) {
+	t.Parallel()
+
+	source := `
+hook "foo" {
+	command = ["test"]
+}
+
+resource "example" "aws:ec2/vpc:Vpc" {
+  options {
+	hooks = {
+		afterRefresh = [foo]
+	}
+  }
+}`
+
+	program, diags, err := ParseAndBindProgram(t, source, "program.pp")
+
+	require.NoError(t, err)
+	require.Empty(t, diags)
+
+	hooks := program.Hooks()
+	require.Len(t, hooks, 1)
+
+	resources := slices.Collect(fxslices.Filter(program.Nodes, func(n pcl.Node) bool {
+		_, ok := n.(*pcl.Resource)
+		return ok
+	}))
+	require.Len(t, resources, 1)
+
+	resource := resources[0].(*pcl.Resource)
+	require.NotNil(t, resource)
+
+	require.NotNil(t, resource.Options)
+	hookBindings := resource.Options.Hooks
+	require.NotNil(t, hookBindings)
+	val, diags := hookBindings.Evaluate(&hcl.EvalContext{})
+	require.Empty(t, diags)
+	expected := cty.ObjectVal(map[string]cty.Value{
+		"afterRefresh": cty.TupleVal([]cty.Value{
+			cty.StringVal("foo"),
+		}),
+	})
+	assert.Equal(t, expected, val)
+}
+
 // Test that trying to use a hook name that doesn't exist is a bind error.
 func TestBindingInvalidHookOptions(t *testing.T) {
 	t.Parallel()

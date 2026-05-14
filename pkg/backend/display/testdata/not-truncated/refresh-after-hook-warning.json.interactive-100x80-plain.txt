@@ -1,0 +1,18 @@
+View in Browser (Ctrl+O): link
+
+     Type                 Name           Status     Info
+     pulumi:pulumi:Stack  project-stack             1 message
+     └─ pkgA:m:typA       resA                      1 warning
+
+Diagnostics:
+  pkgA:m:typA (resA):
+    after hook "badAfterRefresh" failed: bad after refresh
+
+  pulumi:pulumi:Stack (project-stack):
+    Configuration:
+
+Resources:
+    1 unchanged
+
+Duration: 1s
+

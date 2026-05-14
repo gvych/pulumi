@@ -35,6 +35,7 @@ import (
 //	options {
 //	    hooks = {
 //	        beforeCreate = [myHook]
+//	        afterRefresh = [myHook]
 //	    }
 //	}
 type Hook struct {
