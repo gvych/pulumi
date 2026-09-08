@@ -39,6 +39,7 @@ import (
 	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/contract"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/logging"
+	pulumirpc "github.com/pulumi/pulumi/sdk/v3/proto/go"
 )
 
 // StepCompleteFunc is the type of functions returned from Step.Apply. These
@@ -1565,6 +1566,29 @@ func (s *RefreshStep) Apply() (resource.Status, StepCompleteFunc, error) {
 		return resource.StatusOK, nil, err
 	}
 
+	// Refresh hooks are only run when the refresh is driven by the program (e.g. `pulumi refresh --run-program`), as
+	// that is the only case where the hook callbacks are registered. s.cts is only set by the step generator in that
+	// mode, so use it as the gate. The hook names come from the goal (s.new) rather than the checkpoint (s.old).
+	if s.cts != nil {
+		if err := s.Deployment().RunHooks(
+			s.new.ResourceHooks[resource.BeforeRefresh],
+			resource.BeforeRefresh,
+			resourceID,
+			s.URN(),
+			s.URN().Name(),
+			s.Type(),
+			resourceOptionsFromState(s.old),
+			nil, /* newOptions */
+			nil, /* newInputs */
+			s.old.Inputs,
+			nil, /* newOutputs */
+			s.old.Outputs,
+		); err != nil {
+			s.cts.MustReject(err)
+			return resource.StatusOK, nil, err
+		}
+	}
+
 	resourceStatusAddress := s.deployment.resourceStatus.Address()
 	resourceStatusToken, err := s.deployment.resourceStatus.ReserveToken(
 		s.URN(), true /*refresh*/, s.Persisted(), /* persisted */
@@ -1717,6 +1741,36 @@ func (s *RefreshStep) Apply() (resource.Status, StepCompleteFunc, error) {
 		}
 	} else {
 		s.isDeleted = true
+	}
+
+	if s.cts != nil {
+		var newOptions *pulumirpc.ResourceOptions
+		var newInputs, newOutputs resource.PropertyMap
+		if !s.isDeleted {
+			newOptions = resourceOptionsFromState(s.new)
+			newInputs = s.new.Inputs
+			newOutputs = s.new.Outputs
+		}
+
+		if err := s.Deployment().RunHooks(
+			s.new.ResourceHooks[resource.AfterRefresh],
+			resource.AfterRefresh,
+			resourceID,
+			s.URN(),
+			s.URN().Name(),
+			s.Type(),
+			resourceOptionsFromState(s.old),
+			newOptions,
+			newInputs,
+			s.old.Inputs,
+			newOutputs,
+			s.old.Outputs,
+		); err != nil {
+			// The resource was refreshed successfully, only the after-hook failed. Surface the error and record it as
+			// a deployment-level failure, but let the step complete so the refreshed state is committed.
+			s.Deployment().Diag().Errorf(diag.RawMessage(s.URN(), err.Error()))
+			s.Deployment().RecordPostStepError(err)
+		}
 	}
 
 	complete := func() {
