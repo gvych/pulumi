@@ -1536,6 +1536,10 @@ export namespace ConstructRequest {
         getAfterRefreshList(): Array<string>;
         setAfterRefreshList(value: Array<string>): ResourceHooksBinding;
         addAfterRefresh(value: string, index?: number): string;
+        clearBeforeRefreshList(): void;
+        getBeforeRefreshList(): Array<string>;
+        setBeforeRefreshList(value: Array<string>): ResourceHooksBinding;
+        addBeforeRefresh(value: string, index?: number): string;
 
         serializeBinary(): Uint8Array;
         toObject(includeInstance?: boolean): ResourceHooksBinding.AsObject;
@@ -1557,6 +1561,7 @@ export namespace ConstructRequest {
             afterDeleteList: Array<string>,
             onErrorList: Array<string>,
             afterRefreshList: Array<string>,
+            beforeRefreshList: Array<string>,
         }
     }
 

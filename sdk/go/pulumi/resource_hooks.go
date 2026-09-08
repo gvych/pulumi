@@ -39,6 +39,7 @@ func marshalResourceHooks(
 		"AfterUpdate",
 		"BeforeDelete",
 		"AfterDelete",
+		"BeforeRefresh",
 		"AfterRefresh",
 		"OnError",
 	}

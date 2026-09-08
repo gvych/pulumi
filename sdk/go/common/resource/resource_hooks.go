@@ -18,18 +18,19 @@ package resource
 type HookType string
 
 const (
-	BeforeCreate HookType = "BeforeCreate"
-	AfterCreate  HookType = "AfterCreate"
-	BeforeUpdate HookType = "BeforeUpdate"
-	AfterUpdate  HookType = "AfterUpdate"
-	BeforeDelete HookType = "BeforeDelete"
-	AfterDelete  HookType = "AfterDelete"
-	OnError      HookType = "OnError"
-	AfterRefresh HookType = "AfterRefresh"
+	BeforeCreate  HookType = "BeforeCreate"
+	AfterCreate   HookType = "AfterCreate"
+	BeforeUpdate  HookType = "BeforeUpdate"
+	AfterUpdate   HookType = "AfterUpdate"
+	BeforeDelete  HookType = "BeforeDelete"
+	AfterDelete   HookType = "AfterDelete"
+	BeforeRefresh HookType = "BeforeRefresh"
+	AfterRefresh  HookType = "AfterRefresh"
+	OnError       HookType = "OnError"
 )
 
 func IsBeforeHook(hookType HookType) bool {
-	return hookType == BeforeCreate || hookType == BeforeUpdate || hookType == BeforeDelete
+	return hookType == BeforeCreate || hookType == BeforeUpdate || hookType == BeforeDelete || hookType == BeforeRefresh
 }
 
 func IsAfterHook(hookType HookType) bool {

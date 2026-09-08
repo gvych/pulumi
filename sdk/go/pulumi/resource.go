@@ -338,15 +338,16 @@ type ResourceHookOptions struct {
 //
 // Depending on the hook type, only some of the new/old inputs/outputs are set.
 //
-// | Hook Type     | old_inputs | new_inputs | old_outputs | new_outputs |
-// | ------------- | ---------- | ---------- | ----------- | ----------- |
-// | before_create |            | ✓          |             |             |
-// | after_create  |            | ✓          |             | ✓           |
-// | before_update | ✓          | ✓          | ✓           |             |
-// | after_update  | ✓          | ✓          | ✓           | ✓           |
-// | before_delete | ✓          |            | ✓           |             |
-// | after_delete  | ✓          |            | ✓           |             |
-// | after_refresh | ✓          | ✓          | ✓           | ✓           |
+// | Hook Type      | old_inputs | new_inputs | old_outputs | new_outputs |
+// | -------------- | ---------- | ---------- | ----------- | ----------- |
+// | before_create  |            | ✓          |             |             |
+// | after_create   |            | ✓          |             | ✓           |
+// | before_update  | ✓          | ✓          | ✓           |             |
+// | after_update   | ✓          | ✓          | ✓           | ✓           |
+// | before_delete  | ✓          |            | ✓           |             |
+// | after_delete   | ✓          |            | ✓           |             |
+// | before_refresh | ✓          |            | ✓           |             |
+// | after_refresh  | ✓          | ✓          | ✓           | ✓           |
 type ResourceHookArgs struct {
 	URN        URN                  // The URN of the resource that triggered the hook.
 	ID         ID                   // The ID of the resource that triggered the hook.
@@ -416,7 +417,7 @@ type ErrorHook struct {
 // hooks require the operation to run with `--run-program`, to ensure that the
 // program which defines the hooks is available.
 //
-// When running `pulumi refresh`, `after_refresh` resource hooks require
+// When running `pulumi refresh`, `before_refresh` and `after_refresh` resource hooks require
 // `--run-program` for the same reason.
 type ResourceHookBinding struct {
 	BeforeCreate []*ResourceHook // Hooks to be invoked before the resource is created.
@@ -433,6 +434,11 @@ type ResourceHookBinding struct {
 	// Note that delete hooks require that destroy operations are run with
 	// `--run-program`.
 	AfterDelete []*ResourceHook
+	// Hooks to be invoked before the resource is refreshed.
+	//
+	// Note that refresh hooks require refresh operations to run with
+	// `--run-program`.
+	BeforeRefresh []*ResourceHook
 	// Hooks to be invoked after the resource is refreshed.
 	//
 	// Note that refresh hooks require refresh operations to run with
@@ -995,6 +1001,7 @@ func ResourceHooks(hooks *ResourceHookBinding) ResourceOption {
 		ro.Hooks.BeforeDelete = append(ro.Hooks.BeforeDelete, hooks.BeforeDelete...)
 		ro.Hooks.AfterDelete = append(ro.Hooks.AfterDelete, hooks.AfterDelete...)
 		ro.Hooks.AfterRefresh = append(ro.Hooks.AfterRefresh, hooks.AfterRefresh...)
+		ro.Hooks.BeforeRefresh = append(ro.Hooks.BeforeRefresh, hooks.BeforeRefresh...)
 		ro.Hooks.OnError = append(ro.Hooks.OnError, hooks.OnError...)
 	})
 }

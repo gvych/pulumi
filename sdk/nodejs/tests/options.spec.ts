@@ -265,6 +265,14 @@ describe("options", () => {
 
                 assert.deepStrictEqual(result.hooks?.afterRefresh, [a, b]);
             });
+            it("merges beforeRefresh hooks", async () => {
+                const a = () => undefined;
+                const b = () => undefined;
+
+                const result = mergeOptions({ hooks: { beforeRefresh: [a] } }, { hooks: { beforeRefresh: [b] } });
+
+                assert.deepStrictEqual(result.hooks?.beforeRefresh, [a, b]);
+            });
         });
     });
 });

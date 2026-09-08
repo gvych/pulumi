@@ -458,6 +458,7 @@ func (ctx *Context) registerTransform(t ResourceTransform) (*pulumirpc.Callback,
 				opts.Hooks.BeforeDelete = makeStubHooks(rpcReq.Options.Hooks.GetBeforeDelete())
 				opts.Hooks.AfterDelete = makeStubHooks(rpcReq.Options.Hooks.GetAfterDelete())
 				opts.Hooks.AfterRefresh = makeStubHooks(rpcReq.Options.Hooks.GetAfterRefresh())
+				opts.Hooks.BeforeRefresh = makeStubHooks(rpcReq.Options.Hooks.GetBeforeRefresh())
 				opts.Hooks.OnError = makeStubErrorHooks(rpcReq.Options.Hooks.GetOnError())
 			}
 		}

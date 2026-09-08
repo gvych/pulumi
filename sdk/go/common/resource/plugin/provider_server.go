@@ -863,6 +863,7 @@ func (p *providerServer) Construct(ctx context.Context,
 		hooks[resource.BeforeDelete] = binding.GetBeforeDelete()
 		hooks[resource.AfterDelete] = binding.GetAfterDelete()
 		hooks[resource.AfterRefresh] = binding.GetAfterRefresh()
+		hooks[resource.BeforeRefresh] = binding.GetBeforeRefresh()
 		hooks[resource.OnError] = binding.GetOnError()
 	}
 

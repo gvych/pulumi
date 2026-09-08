@@ -1522,6 +1522,28 @@ func (s *RefreshStep) Apply() (resource.Status, StepCompleteFunc, error) {
 		return resource.StatusOK, nil, err
 	}
 
+	if s.deployment.opts != nil && s.deployment.opts.RefreshProgram && s.cts != nil {
+		if err := s.Deployment().RunHooks(
+			s.new.ResourceHooks[resource.BeforeRefresh],
+			resource.BeforeRefresh,
+			resourceID,
+			s.URN(),
+			s.URN().Name(),
+			s.Type(),
+			resourceOptionsFromState(s.old),
+			nil, /* newOptions */
+			nil, /* newInputs */
+			s.old.Inputs,
+			nil, /* newOutputs */
+			s.old.Outputs,
+		); err != nil {
+			if s.cts != nil {
+				s.cts.MustReject(err)
+			}
+			return resource.StatusOK, nil, err
+		}
+	}
+
 	resourceStatusAddress := s.deployment.resourceStatus.Address()
 	resourceStatusToken, err := s.deployment.resourceStatus.ReserveToken(
 		s.URN(), true /*refresh*/, s.Persisted() /* persisted */)

@@ -14,14 +14,16 @@ class ResourceHookArgs:
 
     Depending on the hook type, only some of the new/old inputs/outputs are set.
 
-    | Hook Type     | old_inputs | new_inputs | old_outputs | new_outputs |
-    | ------------- | ---------- | ---------- | ----------- | ----------- |
-    | before_create |            | ✓          |             |             |
-    | after_create  |            | ✓          |             | ✓           |
-    | before_update | ✓          | ✓          | ✓           |             |
-    | after_update  | ✓          | ✓          | ✓           | ✓           |
-    | before_delete | ✓          |            | ✓           |             |
-    | after_delete  | ✓          |            | ✓           |             |
+    | Hook Type      | old_inputs | new_inputs | old_outputs | new_outputs |
+    | -------------- | ---------- | ---------- | ----------- | ----------- |
+    | before_create  |            | ✓          |             |             |
+    | after_create   |            | ✓          |             | ✓           |
+    | before_update  | ✓          | ✓          | ✓           |             |
+    | after_update   | ✓          | ✓          | ✓           | ✓           |
+    | before_delete  | ✓          |            | ✓           |             |
+    | after_delete   | ✓          |            | ✓           |             |
+    | before_refresh | ✓          |            | ✓           |             |
+    | after_refresh  | ✓          | ✓          | ✓           | ✓           |
     """
 
     urn: str
@@ -279,6 +281,9 @@ class ResourceHookBinding:
     When running `pulumi destroy`, `before_delete` and `after_delete` resource
     hooks require the operation to run with `--run-program`, to ensure that the
     program which defines the hooks is available.
+
+    When running `pulumi refresh`, `before_refresh` and `after_refresh` resource
+    hooks require `--run-program` for the same reason.
     """
 
     before_create: Optional[list[Union[ResourceHook, ResourceHookFunction]]]
@@ -307,6 +312,18 @@ class ResourceHookBinding:
     :class:`ResourceHookFunction`. This is because the engine needs to be able to identify a hook when a resource is
     deleted.
     """
+    before_refresh: Optional[list[Union[ResourceHook, ResourceHookFunction]]]
+    """
+    Hooks to be invoked before the resource is refreshed.
+
+    Note that refresh hooks require that refresh operations are run with `--run-program`.
+    """
+    after_refresh: Optional[list[Union[ResourceHook, ResourceHookFunction]]]
+    """
+    Hooks to be invoked after the resource is refreshed.
+
+    Note that refresh hooks require that refresh operations are run with `--run-program`.
+    """
     on_error: Optional[list["ErrorHook"]]
     """Hooks to be invoked when a resource operation fails. Return True to retry, False to not retry."""
 
@@ -318,6 +335,8 @@ class ResourceHookBinding:
         after_update: Optional[list[Union[ResourceHook, ResourceHookFunction]]] = None,
         before_delete: Optional[list[ResourceHook]] = None,
         after_delete: Optional[list[ResourceHook]] = None,
+        before_refresh: Optional[list[Union[ResourceHook, ResourceHookFunction]]] = None,
+        after_refresh: Optional[list[Union[ResourceHook, ResourceHookFunction]]] = None,
         on_error: Optional[list["ErrorHook"]] = None,
     ):
         self.before_create = before_create
@@ -326,6 +345,8 @@ class ResourceHookBinding:
         self.after_update = after_update
         self.before_delete = before_delete
         self.after_delete = after_delete
+        self.before_refresh = before_refresh
+        self.after_refresh = after_refresh
         self.on_error = on_error
 
     def __repr__(self):
@@ -336,6 +357,8 @@ class ResourceHookBinding:
             + f"after_update={self.after_update}, "
             + f"before_delete={self.before_delete}, "
             + f"after_delete={self.after_delete}, "
+            + f"before_refresh={self.before_refresh}, "
+            + f"after_refresh={self.after_refresh}, "
             + f"on_error={self.on_error})"
         )
 
@@ -367,6 +390,8 @@ class ResourceHookBinding:
         dest.after_update = _merge_lists(dest.after_update, source.after_update)
         dest.before_delete = _merge_lists(dest.before_delete, source.before_delete)
         dest.after_delete = _merge_lists(dest.after_delete, source.after_delete)
+        dest.before_refresh = _merge_lists(dest.before_refresh, source.before_refresh)
+        dest.after_refresh = _merge_lists(dest.after_refresh, source.after_refresh)
         dest.on_error = _merge_lists(dest.on_error, source.on_error)
 
         return dest

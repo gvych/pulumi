@@ -1122,15 +1122,16 @@ export interface ResourceHookOptions {
  * ResourceHookArgs represents the arguments passed to a resource hook
  * Depending on the hook type, only some of the new/old inputs/outputs are set.
  *
- * | Hook Type     | old_inputs | new_inputs | old_outputs | new_outputs |
- * | ------------- | ---------- | ---------- | ----------- | ----------- |
- * | before_create |            | ✓          |             |             |
- * | after_create  |            | ✓          |             | ✓           |
- * | before_update | ✓          | ✓          | ✓           |             |
- * | after_update  | ✓          | ✓          | ✓           | ✓           |
- * | before_delete | ✓          |            | ✓           |             |
- * | after_delete  | ✓          |            | ✓           |             |
- * | after_refresh | ✓          | ✓          | ✓           | ✓           |
+ * | Hook Type      | old_inputs | new_inputs | old_outputs | new_outputs |
+ * | -------------- | ---------- | ---------- | ----------- | ----------- |
+ * | before_create  |            | ✓          |             |             |
+ * | after_create   |            | ✓          |             | ✓           |
+ * | before_update  | ✓          | ✓          | ✓           |             |
+ * | after_update   | ✓          | ✓          | ✓           | ✓           |
+ * | before_delete  | ✓          |            | ✓           |             |
+ * | after_delete   | ✓          |            | ✓           |             |
+ * | before_refresh | ✓          |            | ✓           |             |
+ * | after_refresh  | ✓          | ✓          | ✓           | ✓           |
  */
 export interface ResourceHookArgs {
     /**
@@ -1279,7 +1280,7 @@ export class ErrorHook {
  * hooks require the operation to run with `--run-program`, to ensure that the
  * program which defines the hooks is available.
  *
- * When running `pulumi refresh`, `after_refresh` resource hooks require
+ * When running `pulumi refresh`, `before_refresh` and `after_refresh` resource hooks require
  * `--run-program` for the same reason.
  */
 export interface ResourceHookBinding {
@@ -1317,6 +1318,12 @@ export interface ResourceHookBinding {
      * deleted.
      */
     afterDelete?: Array<ResourceHook>;
+    /**
+     * Hooks to be invoked before the resource is refreshed.
+     *
+     * Note that refresh hooks require refresh operations to run with `--run-program`.
+     */
+    beforeRefresh?: Array<ResourceHookFunction | ResourceHook>;
     /**
      * Hooks to be invoked after the resource is refreshed.
      *
@@ -1722,6 +1729,7 @@ export function mergeOptions(opts1: ResourceOptions | undefined, opts2: Resource
             "afterUpdate",
             "beforeDelete",
             "afterDelete",
+            "beforeRefresh",
             "afterRefresh",
         ] as const;
         for (const hookType of hookTypes) {

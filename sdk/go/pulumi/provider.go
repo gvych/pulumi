@@ -143,6 +143,7 @@ func construct(ctx context.Context, req *pulumirpc.ConstructRequest, engineConn 
 		hooks.BeforeDelete = makeStubHooks(binding.GetBeforeDelete())
 		hooks.AfterDelete = makeStubHooks(binding.GetAfterDelete())
 		hooks.AfterRefresh = makeStubHooks(binding.GetAfterRefresh())
+		hooks.BeforeRefresh = makeStubHooks(binding.GetBeforeRefresh())
 		hooks.OnError = makeStubErrorHooks(binding.GetOnError())
 	}
 

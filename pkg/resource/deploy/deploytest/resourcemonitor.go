@@ -165,14 +165,15 @@ type ResourceHook struct {
 }
 
 type ResourceHookBindings struct {
-	BeforeCreate []*ResourceHook
-	AfterCreate  []*ResourceHook
-	BeforeUpdate []*ResourceHook
-	AfterUpdate  []*ResourceHook
-	BeforeDelete []*ResourceHook
-	AfterDelete  []*ResourceHook
-	AfterRefresh []*ResourceHook
-	OnError      []*ResourceHook
+	BeforeCreate  []*ResourceHook
+	AfterCreate   []*ResourceHook
+	BeforeUpdate  []*ResourceHook
+	AfterUpdate   []*ResourceHook
+	BeforeDelete  []*ResourceHook
+	AfterDelete   []*ResourceHook
+	BeforeRefresh []*ResourceHook
+	AfterRefresh  []*ResourceHook
+	OnError       []*ResourceHook
 }
 
 type ResourceHookFunc func(
@@ -218,6 +219,9 @@ func (binding ResourceHookBindings) marshal() *pulumirpc.RegisterResourceRequest
 	}
 	for _, hook := range binding.AfterDelete {
 		m.AfterDelete = append(m.AfterDelete, hook.Name)
+	}
+	for _, hook := range binding.BeforeRefresh {
+		m.BeforeRefresh = append(m.BeforeRefresh, hook.Name)
 	}
 	for _, hook := range binding.AfterRefresh {
 		m.AfterRefresh = append(m.AfterRefresh, hook.Name)
