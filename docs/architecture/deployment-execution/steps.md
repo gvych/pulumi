@@ -208,6 +208,14 @@ showing changes between provider state and program's desired state (inverted
 from normal diff direction). The `ResultOp` method returns whether the resource
 is same, updated, or deleted.
 
+When the refresh runs the program (e.g. `pulumi refresh --run-program`), the
+refresh step also runs `BeforeRefresh` hooks before the provider's `Read` and
+`AfterRefresh` hooks once the refreshed (or deleted) state has been computed.
+Hook names are taken from the resource registered by the program, so refreshes
+that only operate on state never invoke them. A failing `BeforeRefresh` hook
+skips the `Read`; a failing `AfterRefresh` hook still commits the refreshed
+state, like other after hooks.
+
 ### ImportStep
 
 `ImportStep`s bring existing cloud resources under Pulumi management (unlike

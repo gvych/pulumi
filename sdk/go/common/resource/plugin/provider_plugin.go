@@ -2115,6 +2115,8 @@ func (p *provider) Construct(ctx context.Context, req ConstructRequest) (Constru
 		resourceHook.AfterUpdate = req.Options.ResourceHooks[resource.AfterUpdate]
 		resourceHook.BeforeDelete = req.Options.ResourceHooks[resource.BeforeDelete]
 		resourceHook.AfterDelete = req.Options.ResourceHooks[resource.AfterDelete]
+		resourceHook.BeforeRefresh = req.Options.ResourceHooks[resource.BeforeRefresh]
+		resourceHook.AfterRefresh = req.Options.ResourceHooks[resource.AfterRefresh]
 	}
 
 	aliases := make([]*pulumirpc.Alias, len(req.Options.Aliases))

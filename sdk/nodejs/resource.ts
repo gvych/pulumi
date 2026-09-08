@@ -1132,14 +1132,16 @@ export interface ResourceHookOptions {
  * ResourceHookArgs represents the arguments passed to a resource hook
  * Depending on the hook type, only some of the new/old inputs/outputs are set.
  *
- * | Hook Type     | old_inputs | new_inputs | old_outputs | new_outputs |
- * | ------------- | ---------- | ---------- | ----------- | ----------- |
- * | before_create |            | ✓          |             |             |
- * | after_create  |            | ✓          |             | ✓           |
- * | before_update | ✓          | ✓          | ✓           |             |
- * | after_update  | ✓          | ✓          | ✓           | ✓           |
- * | before_delete | ✓          |            | ✓           |             |
- * | after_delete  | ✓          |            | ✓           |             |
+ * | Hook Type      | old_inputs | new_inputs | old_outputs | new_outputs |
+ * | -------------- | ---------- | ---------- | ----------- | ----------- |
+ * | before_create  |            | ✓          |             |             |
+ * | after_create   |            | ✓          |             | ✓           |
+ * | before_update  | ✓          | ✓          | ✓           |             |
+ * | after_update   | ✓          | ✓          | ✓           | ✓           |
+ * | before_delete  | ✓          |            | ✓           |             |
+ * | after_delete   | ✓          |            | ✓           |             |
+ * | before_refresh | ✓          |            | ✓           |             |
+ * | after_refresh  | ✓          | ✓          | ✓           | ✓           |
  */
 export interface ResourceHookArgs {
     /**
@@ -1287,7 +1289,9 @@ export class ErrorHook {
  *
  * When running `pulumi destroy`, `before_delete` and `after_delete` resource
  * hooks require the operation to run with `--run-program`, to ensure that the
- * program which defines the hooks is available.
+ * program which defines the hooks is available. Likewise, `before_refresh` and
+ * `after_refresh` resource hooks only run when the refresh runs the program
+ * (`pulumi refresh --run-program` or `pulumi up --refresh --run-program`).
  */
 export interface ResourceHookBinding {
     /**
@@ -1324,6 +1328,21 @@ export interface ResourceHookBinding {
      * deleted.
      */
     afterDelete?: Array<ResourceHook>;
+    /**
+     * Hooks to be invoked before the resource is refreshed.
+     *
+     * Note that refresh hooks only run when the refresh runs the program, i.e. `pulumi refresh --run-program` or
+     * `pulumi up --refresh --run-program`. They are not invoked by a refresh that only operates on state.
+     */
+    beforeRefresh?: Array<ResourceHookFunction | ResourceHook>;
+    /**
+     * Hooks to be invoked after the resource is refreshed.
+     *
+     * Note that refresh hooks only run when the refresh runs the program, i.e. `pulumi refresh --run-program` or
+     * `pulumi up --refresh --run-program`. They are not invoked by a refresh that only operates on state. If the
+     * refresh finds that the resource no longer exists, the new inputs and outputs are undefined.
+     */
+    afterRefresh?: Array<ResourceHookFunction | ResourceHook>;
     /**
      * Hooks to be invoked when an operation fails and is retryable.
      *
@@ -1723,6 +1742,8 @@ export function mergeOptions(opts1: ResourceOptions | undefined, opts2: Resource
             "afterUpdate",
             "beforeDelete",
             "afterDelete",
+            "beforeRefresh",
+            "afterRefresh",
             "onError",
         ] as const;
         for (const hookType of hookTypes) {

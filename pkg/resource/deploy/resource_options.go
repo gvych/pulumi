@@ -79,13 +79,15 @@ func hookBindingsToProto(
 		return nil
 	}
 	return &pulumirpc.RegisterResourceRequest_ResourceHooksBinding{
-		BeforeCreate: append([]string(nil), bindings[resource.BeforeCreate]...),
-		AfterCreate:  append([]string(nil), bindings[resource.AfterCreate]...),
-		BeforeUpdate: append([]string(nil), bindings[resource.BeforeUpdate]...),
-		AfterUpdate:  append([]string(nil), bindings[resource.AfterUpdate]...),
-		BeforeDelete: append([]string(nil), bindings[resource.BeforeDelete]...),
-		AfterDelete:  append([]string(nil), bindings[resource.AfterDelete]...),
-		OnError:      append([]string(nil), bindings[resource.OnError]...),
+		BeforeCreate:  append([]string(nil), bindings[resource.BeforeCreate]...),
+		AfterCreate:   append([]string(nil), bindings[resource.AfterCreate]...),
+		BeforeUpdate:  append([]string(nil), bindings[resource.BeforeUpdate]...),
+		AfterUpdate:   append([]string(nil), bindings[resource.AfterUpdate]...),
+		BeforeDelete:  append([]string(nil), bindings[resource.BeforeDelete]...),
+		AfterDelete:   append([]string(nil), bindings[resource.AfterDelete]...),
+		BeforeRefresh: append([]string(nil), bindings[resource.BeforeRefresh]...),
+		AfterRefresh:  append([]string(nil), bindings[resource.AfterRefresh]...),
+		OnError:       append([]string(nil), bindings[resource.OnError]...),
 	}
 }
 

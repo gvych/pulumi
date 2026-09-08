@@ -22,7 +22,8 @@ function beforeDelete(args: ResourceHookArgs) {
 
 const beforeDeleteHook = new ResourceHook("beforeDelete", beforeDelete);
 
-// removed `res` here, we expect its beforeDelete hook to be called
+// removed `res` here (along with its anonymous beforeRefresh/afterRefresh hooks), we expect its beforeDelete hook to
+// be called
 
 function funComp(args: ResourceHookArgs) {
     const childId = args.newOutputs["childId"]

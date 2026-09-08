@@ -199,6 +199,994 @@ func TestResourceHooksAfterCreate(t *testing.T) {
 	require.Equal(t, snap.Resources[1].URN.Name(), "resA")
 }
 
+// Refresh hook behavior contract:
+//   - The hook identifiers are BeforeRefresh and AfterRefresh in the engine, and beforeRefresh / afterRefresh in SDK
+//     resource options.
+//   - The engine triggers them only for program-run refreshes, such as `pulumi refresh --run-program` and
+//     `pulumi up --refresh --run-program`. Classic refresh does not run the program, so callbacks are not registered
+//     and persisted hook names must not be invoked.
+//   - BeforeRefresh runs after the provider has been resolved and before provider Read. Old values come from checkpoint
+//     state; new inputs, outputs, and options are nil because refreshed state is not available yet.
+//   - AfterRefresh runs after the provider Read returns and the refreshed state (or deletion result) has been applied
+//     to the refresh step, but before the refresh step completes. Old values come from checkpoint state; new values
+//     come from the refreshed state. If refresh determines the resource was deleted, id is the checkpoint ID and new
+//     inputs, outputs, and options are nil.
+//   - Multiple hooks of the same type run in configured order. When both are bound, BeforeRefresh hooks run, then
+//     Read, then AfterRefresh hooks.
+//   - BeforeRefresh follows before-hook error semantics: a failure fails the refresh of that resource, skips later
+//     before hooks, and skips provider Read and AfterRefresh hooks.
+//   - AfterRefresh follows after-hook error semantics: the refreshed state is still committed, the error is surfaced
+//     as an error diagnostic and fails the deployment, unless the hook has IgnoreErrors set in which case it is
+//     logged as a warning.
+//   - Like all other hooks, refresh hooks are skipped on dry runs unless OnDryRun is set.
+//   - Hooks cannot mutate the refreshed state, provider response, diff, or plan.
+
+func TestResourceHooksAfterRefreshRunProgram(t *testing.T) {
+	t.Parallel()
+
+	createInputs := resource.NewPropertyMapFromMap(map[string]any{"input": "old-input"})
+	createOutputs := resource.NewPropertyMapFromMap(map[string]any{"output": "old-output"})
+	refreshedInputs := resource.NewPropertyMapFromMap(map[string]any{"input": "new-input"})
+	refreshedOutputs := resource.NewPropertyMapFromMap(map[string]any{"output": "new-output"})
+
+	var operations []string
+	var firstHookCalls, secondHookCalls int
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: createOutputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					operations = append(operations, "read")
+					require.Equal(t, createInputs, req.Inputs)
+					require.Equal(t, createOutputs, req.State)
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  refreshedInputs,
+							Outputs: refreshedOutputs,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		firstHook, err := deploytest.NewHook(monitor, callbacks, "firstAfterRefresh", func(
+			_ context.Context, urn resource.URN, id resource.ID, name string, typ tokens.Type,
+			oldOptions *pulumirpc.ResourceOptions, newOptions *pulumirpc.ResourceOptions,
+			newInputs, oldInputs, newOutputs, oldOutputs resource.PropertyMap,
+		) error {
+			operations = append(operations, "first-hook")
+			firstHookCalls++
+			require.Equal(t, resource.URN("urn:pulumi:test::test::pkgA:m:typA::resA"), urn)
+			require.Equal(t, resource.ID("res-id"), id)
+			require.Equal(t, "resA", name)
+			require.Equal(t, tokens.Type("pkgA:m:typA"), typ)
+			require.NotNil(t, oldOptions)
+			require.NotNil(t, newOptions)
+			require.Equal(t, createInputs.Mappable(), oldInputs.Mappable())
+			require.Equal(t, refreshedInputs.Mappable(), newInputs.Mappable())
+			require.Equal(t, createOutputs.Mappable(), oldOutputs.Mappable())
+			require.Equal(t, refreshedOutputs.Mappable(), newOutputs.Mappable())
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		secondHook, err := deploytest.NewHook(monitor, callbacks, "secondAfterRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			operations = append(operations, "second-hook")
+			secondHookCalls++
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: createInputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				AfterRefresh: []*deploytest.ResourceHook{firstHook, secondHook},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Zero(t, firstHookCalls)
+	require.Zero(t, secondHookCalls)
+
+	operations = nil
+	snap, err = lt.TestOp(RefreshV2).RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "1")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Equal(t, []string{"read", "first-hook", "second-hook"}, operations)
+	require.Equal(t, 1, firstHookCalls)
+	require.Equal(t, 1, secondHookCalls)
+	require.Equal(t, refreshedInputs, snap.Resources[1].Inputs)
+	require.Equal(t, refreshedOutputs, snap.Resources[1].Outputs)
+}
+
+// A classic refresh (one that does not run the program) has no hook callbacks registered, so hooks bound to a resource
+// must not be invoked even though the hook names are persisted in the checkpoint.
+func TestResourceHooksAfterRefreshClassicRefreshSkipsUnregisteredHooks(t *testing.T) {
+	t.Parallel()
+
+	inputs := resource.NewPropertyMapFromMap(map[string]any{"input": "old-input"})
+	outputs := resource.NewPropertyMapFromMap(map[string]any{"output": "old-output"})
+	refreshedOutputs := resource.NewPropertyMapFromMap(map[string]any{"output": "new-output"})
+
+	var hookCalled bool
+	var readCalled bool
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: outputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					readCalled = true
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  req.Inputs,
+							Outputs: refreshedOutputs,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		hook, err := deploytest.NewHook(monitor, callbacks, "afterRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookCalled = true
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: inputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				AfterRefresh: []*deploytest.ResourceHook{hook},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.False(t, hookCalled)
+	require.Equal(t, []string{"afterRefresh"}, snap.Resources[1].ResourceHooks[resource.AfterRefresh])
+
+	snap, err = lt.TestOp(Refresh).RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "1")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.True(t, readCalled)
+	require.False(t, hookCalled)
+	require.Equal(t, refreshedOutputs, snap.Resources[1].Outputs)
+}
+
+// When an after refresh hook fails, the refreshed state is still committed but the error is surfaced as a diagnostic
+// and the deployment fails, matching the semantics of the other after hooks.
+func TestResourceHooksAfterRefreshError(t *testing.T) {
+	t.Parallel()
+
+	inputs := resource.NewPropertyMapFromMap(map[string]any{"input": "value"})
+	outputs := resource.NewPropertyMapFromMap(map[string]any{"output": "value"})
+	refreshedOutputs := resource.NewPropertyMapFromMap(map[string]any{"output": "new-value"})
+	var hookOrder []string
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: outputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  req.Inputs,
+							Outputs: refreshedOutputs,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		badHook, err := deploytest.NewHook(monitor, callbacks, "badAfterRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookOrder = append(hookOrder, "bad")
+			return errors.New("bad after refresh")
+		}, true, false)
+		require.NoError(t, err)
+
+		laterHook, err := deploytest.NewHook(monitor, callbacks, "laterAfterRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookOrder = append(hookOrder, "later")
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: inputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				AfterRefresh: []*deploytest.ResourceHook{badHook, laterHook},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+
+	validate := func(_ workspace.Project, _ deploy.Target, _ JournalEntries, events []Event, err error) error {
+		sawFailure := false
+		for _, event := range events {
+			if event.Type == DiagEvent {
+				payload := event.Payload().(DiagEventPayload)
+				if payload.Severity == diag.Error &&
+					strings.Contains(payload.Message, "after hook \"badAfterRefresh\" failed: bad after refresh") &&
+					payload.URN.Name() == "resA" {
+					sawFailure = true
+				}
+			}
+		}
+		require.True(t, sawFailure, "expected an error diagnostic for the failed after refresh hook")
+		return err
+	}
+
+	snap, err = lt.TestOp(RefreshV2).
+		RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, validate, "1")
+	require.True(t, result.IsBail(err), "expected a bail result")
+	require.ErrorContains(t, err, "after hook \"badAfterRefresh\" failed: bad after refresh")
+	require.NotNil(t, snap)
+	require.Equal(t, []string{"bad"}, hookOrder, "later after hooks should not run once one has failed")
+	// The refresh itself succeeded so the refreshed state is committed.
+	require.Len(t, snap.Resources, 2)
+	require.Equal(t, refreshedOutputs, snap.Resources[1].Outputs)
+}
+
+// An after refresh hook with IgnoreErrors set logs a warning on failure and does not fail the refresh or stop later
+// hooks from running.
+func TestResourceHooksAfterRefreshErrorIgnoreErrors(t *testing.T) {
+	t.Parallel()
+
+	inputs := resource.NewPropertyMapFromMap(map[string]any{"input": "value"})
+	outputs := resource.NewPropertyMapFromMap(map[string]any{"output": "value"})
+	var hookOrder []string
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: outputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  req.Inputs,
+							Outputs: req.State,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		badHook, err := deploytest.NewHook(monitor, callbacks, "badAfterRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookOrder = append(hookOrder, "bad")
+			return errors.New("bad after refresh")
+		}, true, true /* ignoreErrors */)
+		require.NoError(t, err)
+
+		goodHook, err := deploytest.NewHook(monitor, callbacks, "goodAfterRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookOrder = append(hookOrder, "good")
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: inputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				AfterRefresh: []*deploytest.ResourceHook{badHook, goodHook},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+
+	validate := func(_ workspace.Project, _ deploy.Target, _ JournalEntries, events []Event, err error) error {
+		require.NoError(t, err)
+		sawWarning := false
+		for _, event := range events {
+			if event.Type == DiagEvent {
+				payload := event.Payload().(DiagEventPayload)
+				if payload.Severity == diag.Warning &&
+					strings.Contains(payload.Message, "AfterRefresh hook \"badAfterRefresh\" failed: bad after refresh") &&
+					payload.URN.Name() == "resA" {
+					sawWarning = true
+				}
+			}
+		}
+		require.True(t, sawWarning, "expected a warning for the failed after refresh hook")
+		return nil
+	}
+
+	snap, err = lt.TestOp(RefreshV2).
+		RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, validate, "1")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Equal(t, []string{"bad", "good"}, hookOrder)
+}
+
+// When a refresh finds the resource has been deleted, the after refresh hook still runs, with the checkpoint ID and
+// nil new inputs, outputs and options.
+func TestResourceHooksAfterRefreshDeletedResource(t *testing.T) {
+	t.Parallel()
+
+	inputs := resource.NewPropertyMapFromMap(map[string]any{"input": "old-input"})
+	outputs := resource.NewPropertyMapFromMap(map[string]any{"output": "old-output"})
+	var hookCalled bool
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: outputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{ID: ""},
+						Status:     resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		hook, err := deploytest.NewHook(monitor, callbacks, "afterRefreshDeleted", func(
+			_ context.Context, urn resource.URN, id resource.ID, name string, typ tokens.Type,
+			oldOptions *pulumirpc.ResourceOptions, newOptions *pulumirpc.ResourceOptions,
+			newInputs, oldInputs, newOutputs, oldOutputs resource.PropertyMap,
+		) error {
+			hookCalled = true
+			require.Equal(t, resource.URN("urn:pulumi:test::test::pkgA:m:typA::resA"), urn)
+			require.Equal(t, resource.ID("res-id"), id)
+			require.Equal(t, "resA", name)
+			require.Equal(t, tokens.Type("pkgA:m:typA"), typ)
+			require.NotNil(t, oldOptions)
+			require.Nil(t, newOptions)
+			require.Equal(t, inputs.Mappable(), oldInputs.Mappable())
+			require.Nil(t, newInputs)
+			require.Equal(t, outputs.Mappable(), oldOutputs.Mappable())
+			require.Nil(t, newOutputs)
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: inputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				AfterRefresh: []*deploytest.ResourceHook{hook},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+
+	snap, err = lt.TestOp(RefreshV2).RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "1")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.True(t, hookCalled)
+	require.Len(t, snap.Resources, 1)
+}
+
+func TestResourceHooksBeforeRefreshRunProgram(t *testing.T) {
+	t.Parallel()
+
+	createInputs := resource.NewPropertyMapFromMap(map[string]any{"input": "old-input"})
+	createOutputs := resource.NewPropertyMapFromMap(map[string]any{"output": "old-output"})
+	refreshedInputs := resource.NewPropertyMapFromMap(map[string]any{"input": "new-input"})
+	refreshedOutputs := resource.NewPropertyMapFromMap(map[string]any{"output": "new-output"})
+
+	var operations []string
+	var firstHookCalls, secondHookCalls int
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: createOutputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					operations = append(operations, "read")
+					require.Equal(t, createInputs, req.Inputs)
+					require.Equal(t, createOutputs, req.State)
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  refreshedInputs,
+							Outputs: refreshedOutputs,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		firstHook, err := deploytest.NewHook(monitor, callbacks, "firstBeforeRefresh", func(
+			_ context.Context, urn resource.URN, id resource.ID, name string, typ tokens.Type,
+			oldOptions *pulumirpc.ResourceOptions, newOptions *pulumirpc.ResourceOptions,
+			newInputs, oldInputs, newOutputs, oldOutputs resource.PropertyMap,
+		) error {
+			operations = append(operations, "first-hook")
+			firstHookCalls++
+			require.Equal(t, resource.URN("urn:pulumi:test::test::pkgA:m:typA::resA"), urn)
+			require.Equal(t, resource.ID("res-id"), id)
+			require.Equal(t, "resA", name)
+			require.Equal(t, tokens.Type("pkgA:m:typA"), typ)
+			require.NotNil(t, oldOptions)
+			require.Nil(t, newOptions)
+			require.Equal(t, createInputs.Mappable(), oldInputs.Mappable())
+			require.Nil(t, newInputs)
+			require.Equal(t, createOutputs.Mappable(), oldOutputs.Mappable())
+			require.Nil(t, newOutputs)
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		secondHook, err := deploytest.NewHook(monitor, callbacks, "secondBeforeRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			operations = append(operations, "second-hook")
+			secondHookCalls++
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: createInputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				BeforeRefresh: []*deploytest.ResourceHook{firstHook, secondHook},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Zero(t, firstHookCalls)
+	require.Zero(t, secondHookCalls)
+
+	operations = nil
+	snap, err = lt.TestOp(RefreshV2).RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "1")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Equal(t, []string{"first-hook", "second-hook", "read"}, operations)
+	require.Equal(t, 1, firstHookCalls)
+	require.Equal(t, 1, secondHookCalls)
+	require.Equal(t, refreshedInputs, snap.Resources[1].Inputs)
+	require.Equal(t, refreshedOutputs, snap.Resources[1].Outputs)
+}
+
+func TestResourceHooksBeforeRefreshClassicRefreshSkipsUnregisteredHooks(t *testing.T) {
+	t.Parallel()
+
+	inputs := resource.NewPropertyMapFromMap(map[string]any{"input": "old-input"})
+	outputs := resource.NewPropertyMapFromMap(map[string]any{"output": "old-output"})
+	refreshedOutputs := resource.NewPropertyMapFromMap(map[string]any{"output": "new-output"})
+
+	var hookCalled bool
+	var readCalled bool
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: outputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					readCalled = true
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  req.Inputs,
+							Outputs: refreshedOutputs,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		hook, err := deploytest.NewHook(monitor, callbacks, "beforeRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookCalled = true
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: inputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				BeforeRefresh: []*deploytest.ResourceHook{hook},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.False(t, hookCalled)
+	require.Equal(t, []string{"beforeRefresh"}, snap.Resources[1].ResourceHooks[resource.BeforeRefresh])
+
+	snap, err = lt.TestOp(Refresh).RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "1")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.True(t, readCalled)
+	require.False(t, hookCalled)
+	require.Equal(t, refreshedOutputs, snap.Resources[1].Outputs)
+}
+
+// A failing before refresh hook fails the refresh of the resource, skips later before hooks and skips the provider
+// Read, leaving the checkpoint state untouched.
+func TestResourceHooksBeforeRefreshErrorFailsAndSkipsRead(t *testing.T) {
+	t.Parallel()
+
+	inputs := resource.NewPropertyMapFromMap(map[string]any{"input": "value"})
+	outputs := resource.NewPropertyMapFromMap(map[string]any{"output": "value"})
+	var hookOrder []string
+	var readCalled bool
+	isRefresh := false
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: outputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					readCalled = true
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  req.Inputs,
+							Outputs: req.State,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		badHook, err := deploytest.NewHook(monitor, callbacks, "badBeforeRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookOrder = append(hookOrder, "bad")
+			return errors.New("bad before refresh")
+		}, true, false)
+		require.NoError(t, err)
+
+		laterHook, err := deploytest.NewHook(monitor, callbacks, "laterBeforeRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookOrder = append(hookOrder, "later")
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		afterHook, err := deploytest.NewHook(monitor, callbacks, "afterRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			hookOrder = append(hookOrder, "after")
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: inputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				BeforeRefresh: []*deploytest.ResourceHook{badHook, laterHook},
+				AfterRefresh:  []*deploytest.ResourceHook{afterHook},
+			},
+		})
+		if isRefresh {
+			require.Error(t, err)
+			return err
+		}
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+
+	isRefresh = true
+	snap, err = lt.TestOp(RefreshV2).RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "1")
+	require.True(t, result.IsBail(err))
+	require.ErrorContains(t, err, "before hook \"badBeforeRefresh\" failed: bad before refresh")
+	require.NotNil(t, snap)
+	require.Equal(t, []string{"bad"}, hookOrder)
+	require.False(t, readCalled)
+	require.Len(t, snap.Resources, 2)
+	require.Equal(t, outputs, snap.Resources[1].Outputs)
+}
+
+func TestResourceHooksBeforeAndAfterRefreshOrder(t *testing.T) {
+	t.Parallel()
+
+	inputs := resource.NewPropertyMapFromMap(map[string]any{"input": "old-input"})
+	outputs := resource.NewPropertyMapFromMap(map[string]any{"output": "old-output"})
+	refreshedInputs := resource.NewPropertyMapFromMap(map[string]any{"input": "new-input"})
+	refreshedOutputs := resource.NewPropertyMapFromMap(map[string]any{"output": "new-output"})
+
+	var operations []string
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: outputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					operations = append(operations, "read")
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  refreshedInputs,
+							Outputs: refreshedOutputs,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		beforeHook, err := deploytest.NewHook(monitor, callbacks, "beforeRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			operations = append(operations, "before")
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		afterHook, err := deploytest.NewHook(monitor, callbacks, "afterRefresh", func(
+			_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+			_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+			_, _, _, _ resource.PropertyMap,
+		) error {
+			operations = append(operations, "after")
+			return nil
+		}, true, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: inputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				BeforeRefresh: []*deploytest.ResourceHook{beforeHook},
+				AfterRefresh:  []*deploytest.ResourceHook{afterHook},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+
+	operations = nil
+	snap, err = lt.TestOp(RefreshV2).RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "1")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Equal(t, []string{"before", "read", "after"}, operations)
+	require.Equal(t, refreshedInputs, snap.Resources[1].Inputs)
+	require.Equal(t, refreshedOutputs, snap.Resources[1].Outputs)
+}
+
+// Refresh hooks are skipped on a dry-run (preview) refresh unless they have OnDryRun set.
+func TestResourceHooksRefreshDryRun(t *testing.T) {
+	t.Parallel()
+
+	inputs := resource.NewPropertyMapFromMap(map[string]any{"input": "old-input"})
+	outputs := resource.NewPropertyMapFromMap(map[string]any{"output": "old-output"})
+
+	var dryRunHookCalls []string
+	var hookCalls []string
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					return plugin.CreateResponse{
+						ID:         resource.ID("res-id"),
+						Properties: outputs,
+						Status:     resource.StatusOK,
+					}, nil
+				},
+				ReadF: func(_ context.Context, req plugin.ReadRequest) (plugin.ReadResponse, error) {
+					return plugin.ReadResponse{
+						ReadResult: plugin.ReadResult{
+							ID:      req.ID,
+							Inputs:  req.Inputs,
+							Outputs: req.State,
+						},
+						Status: resource.StatusOK,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(info plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		callbacks, err := deploytest.NewCallbacksServer()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, callbacks.Close()) }()
+
+		record := func(name string) deploytest.ResourceHookFunc {
+			return func(
+				_ context.Context, _ resource.URN, _ resource.ID, _ string, _ tokens.Type,
+				_ *pulumirpc.ResourceOptions, _ *pulumirpc.ResourceOptions,
+				_, _, _, _ resource.PropertyMap,
+			) error {
+				if info.DryRun {
+					dryRunHookCalls = append(dryRunHookCalls, name)
+				} else {
+					hookCalls = append(hookCalls, name)
+				}
+				return nil
+			}
+		}
+
+		beforeDryRun, err := deploytest.NewHook(monitor, callbacks, "beforeDryRun", record("beforeDryRun"), true, false)
+		require.NoError(t, err)
+		beforeNoDryRun, err := deploytest.NewHook(
+			monitor, callbacks, "beforeNoDryRun", record("beforeNoDryRun"), false, false)
+		require.NoError(t, err)
+		afterDryRun, err := deploytest.NewHook(monitor, callbacks, "afterDryRun", record("afterDryRun"), true, false)
+		require.NoError(t, err)
+		afterNoDryRun, err := deploytest.NewHook(
+			monitor, callbacks, "afterNoDryRun", record("afterNoDryRun"), false, false)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:typA", "resA", true, deploytest.ResourceOptions{
+			Inputs: inputs,
+			ResourceHookBindings: deploytest.ResourceHookBindings{
+				BeforeRefresh: []*deploytest.ResourceHook{beforeDryRun, beforeNoDryRun},
+				AfterRefresh:  []*deploytest.ResourceHook{afterDryRun, afterNoDryRun},
+			},
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{T: t, HostF: hostF, SkipDisplayTests: true},
+	}
+	project := p.GetProject()
+
+	snap, err := lt.TestOp(Update).RunStep(project, p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Empty(t, hookCalls)
+	require.Empty(t, dryRunHookCalls)
+
+	// A preview refresh only runs the hooks that opted in to dry runs.
+	_, err = lt.TestOp(RefreshV2).RunStep(project, p.GetTarget(t, snap), p.Options, true, p.BackendClient, nil, "1")
+	require.NoError(t, err)
+	require.Equal(t, []string{"beforeDryRun", "afterDryRun"}, dryRunHookCalls)
+	require.Empty(t, hookCalls)
+
+	// A real refresh runs all of them.
+	snap, err = lt.TestOp(RefreshV2).RunStep(project, p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "2")
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Equal(t, []string{"beforeDryRun", "beforeNoDryRun", "afterDryRun", "afterNoDryRun"}, hookCalls)
+	require.Equal(t, []string{"beforeDryRun", "afterDryRun"}, dryRunHookCalls)
+}
+
 func TestResourceHooks_OptionsAreSent(t *testing.T) {
 	t.Parallel()
 
