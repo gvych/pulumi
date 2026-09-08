@@ -273,6 +273,35 @@ describe("options", () => {
             });
         });
 
+        describe("hooks.beforeRefresh/afterRefresh", () => {
+            it("keeps refresh hooks from opts1 if not provided in opts2", async () => {
+                const before = () => undefined;
+                const after = () => undefined;
+                const result = mergeOptions({ hooks: { beforeRefresh: [before], afterRefresh: [after] } }, {});
+                assert.deepStrictEqual(result.hooks?.beforeRefresh, [before]);
+                assert.deepStrictEqual(result.hooks?.afterRefresh, [after]);
+            });
+            it("keeps refresh hooks from opts2 if not provided in opts1", async () => {
+                const before = () => undefined;
+                const after = () => undefined;
+                const result = mergeOptions({}, { hooks: { beforeRefresh: [before], afterRefresh: [after] } });
+                assert.deepStrictEqual(result.hooks?.beforeRefresh, [before]);
+                assert.deepStrictEqual(result.hooks?.afterRefresh, [after]);
+            });
+            it("merges refresh hooks from opts1 and opts2", async () => {
+                const before1 = () => undefined;
+                const before2 = () => undefined;
+                const after1 = () => undefined;
+                const after2 = () => undefined;
+                const result = mergeOptions(
+                    { hooks: { beforeRefresh: [before1], afterRefresh: [after1] } },
+                    { hooks: { beforeRefresh: [before2], afterRefresh: [after2] } },
+                );
+                assert.deepStrictEqual(result.hooks?.beforeRefresh, [before1, before2]);
+                assert.deepStrictEqual(result.hooks?.afterRefresh, [after1, after2]);
+            });
+        });
+
         describe("envVarMappings", () => {
             it("keeps value from opts1 if not provided in opts2", async () => {
                 const result = mergeOptions({ envVarMappings: { MY_VAR: "PROVIDER_VAR" } }, {});
