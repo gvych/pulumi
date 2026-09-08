@@ -25,10 +25,11 @@ import (
 
 	"github.com/blang/semver"
 	"github.com/pulumi/pulumi/pkg/v3/backend"
+	"github.com/pulumi/pulumi/pkg/v3/registry"
+	"github.com/pulumi/pulumi/pkg/v3/util/progress"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/diag"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/diag/colors"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/registry"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/testing/diagtest"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/env"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
@@ -99,7 +100,7 @@ func TestGetLatestPluginIncludedVersion(t *testing.T) {
 		installPluginSpec: func(
 			_ context.Context, _ string,
 			install workspace.PluginDescriptor, file string,
-			_ diag.Sink, _ colors.Colorization, _ bool,
+			_ diag.Sink, _ *progress.Group, _ colors.Colorization, _ bool,
 		) error {
 			pluginWasInstalled = true
 			assert.Empty(t, file)
@@ -156,7 +157,7 @@ func TestGetPluginDownloadURLFromRegistry(t *testing.T) {
 		installPluginSpec: func(
 			_ context.Context, _ string,
 			install workspace.PluginDescriptor, _ string,
-			_ diag.Sink, _ colors.Colorization, _ bool,
+			_ diag.Sink, _ *progress.Group, _ colors.Colorization, _ bool,
 		) error {
 			pluginWasInstalled = true
 			assert.Equal(t, workspace.PluginDescriptor{
@@ -220,7 +221,7 @@ func TestGetPluginDownloadFromKnownUnpublishedPackage(t *testing.T) {
 		installPluginSpec: func(
 			_ context.Context, _ string,
 			install workspace.PluginDescriptor, _ string,
-			_ diag.Sink, _ colors.Colorization, _ bool,
+			_ diag.Sink, _ *progress.Group, _ colors.Colorization, _ bool,
 		) error {
 			pluginWasInstalled = true
 			assert.Equal(t, workspace.PluginDescriptor{
@@ -315,7 +316,7 @@ func TestRegistryIsNotUsedWhenAFileIsSpecified(t *testing.T) {
 		installPluginSpec: func(
 			_ context.Context, _ string,
 			install workspace.PluginDescriptor, file string,
-			sink diag.Sink, color colors.Colorization, reinstall bool,
+			sink diag.Sink, _ *progress.Group, color colors.Colorization, reinstall bool,
 		) error {
 			wasInstalled = true
 			assert.Equal(t, "./pulumi-resource-some-file.tar.gz", file)
@@ -363,7 +364,7 @@ packages:
 		},
 		installPluginSpec: func(
 			_ context.Context, _ string, install workspace.PluginDescriptor, _ string,
-			_ diag.Sink, _ colors.Colorization, _ bool,
+			_ diag.Sink, _ *progress.Group, _ colors.Colorization, _ bool,
 		) error {
 			require.Equal(t, "./my-provider", install.Name)
 			require.NotContains(t, install.PluginDownloadURL, "github.com/pulumi/pulumi-my-local-provider")
@@ -415,7 +416,7 @@ func TestSuggestedPackagesDisplay(t *testing.T) {
 		},
 		installPluginSpec: func(
 			_ context.Context, _ string, install workspace.PluginDescriptor, _ string,
-			_ diag.Sink, _ colors.Colorization, _ bool,
+			_ diag.Sink, _ *progress.Group, _ colors.Colorization, _ bool,
 		) error {
 			assert.Fail(t, "installPluginSpec should not have been called")
 			return nil

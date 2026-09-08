@@ -17,6 +17,7 @@ package packageinstallation_test
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"math/rand/v2"
 	"path/filepath"
@@ -31,9 +32,8 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/packageinstallation"
+	"github.com/pulumi/pulumi/pkg/v3/resource/plugin"
 	pkgWorkspace "github.com/pulumi/pulumi/pkg/v3/workspace"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/plugin"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
@@ -112,6 +112,7 @@ type invariantPlugin struct {
 	projectDetected  bool
 	project          *workspace.PluginProject
 	requiredPackages []workspace.PackageDescriptor
+	requiredSpecs    []workspace.PackageSpec
 
 	linked []string
 }
@@ -285,11 +286,11 @@ func (w invariantWorkspace) DownloadPlugin(
 	return p, func(success bool) {}, nil
 }
 
-func (w invariantWorkspace) New() (pkgWorkspace.W, error) {
+func (w invariantWorkspace) New(string) (pkgWorkspace.W, error) {
 	return nil, assert.AnError
 }
 
-func (w invariantWorkspace) ReadProject() (*workspace.Project, string, error) {
+func (w invariantWorkspace) ReadProject(string) (*workspace.Project, string, error) {
 	return nil, "", assert.AnError
 }
 
@@ -311,8 +312,11 @@ func (w invariantWorkspace) GenerateLocalSDK(
 	}
 
 	ip := provider.(invariantProvider)
+	// SDKs are emitted per-package, not per-plugin. The path embeds the
+	// package name so two parameterized packages backed by the same plugin
+	// produce distinct LinkablePackageDescriptor.Path values.
 	return workspace.LinkablePackageDescriptor{
-		Path: ip.path,
+		Path: filepath.ToSlash(filepath.Join(ip.path, fmt.Sprintf("sdk-%#v", ip.params))),
 	}, nil
 }
 
@@ -354,27 +358,27 @@ func (w invariantWorkspace) LinkIntoProject(
 
 func (w invariantWorkspace) GetRequiredPackages(
 	ctx context.Context, dirPath string, project *workspace.PluginProject,
-) ([]workspace.PackageDescriptor, error) {
+) ([]workspace.PackageDescriptor, []workspace.PackageSpec, error) {
 	dirPath = filepath.ToSlash(dirPath)
 	pl, ok := w.plugins[dirPath]
 	if !ok || !pl.pathVisible {
 		assert.Failf(w.t, "", "GetRequiredPackages(%q) called on non-visible plugin", dirPath)
-		return nil, assert.AnError
+		return nil, nil, assert.AnError
 	}
-	if pl.requiredPackages == nil {
-		return nil, nil
+	if pl.requiredPackages == nil && pl.requiredSpecs == nil {
+		return nil, nil, nil
 	}
-	return pl.requiredPackages, nil
+	return pl.requiredPackages, pl.requiredSpecs, nil
 }
 
 func (w invariantWorkspace) RunPackage(
 	ctx context.Context,
-	rootDir, pluginPath string, pkgName tokens.Package, params plugin.ParameterizeParameters,
+	rootDir, pluginPath string, params plugin.ParameterizeParameters,
 	originalSpec workspace.PackageSpec,
 ) (plugin.Provider, error) {
 	pluginPath = filepath.ToSlash(pluginPath)
 	if _, ok := w.plainBinaryPaths[pluginPath]; ok {
-		return invariantProvider{path: pluginPath}, nil
+		return invariantProvider{path: pluginPath, params: params}, nil
 	}
 
 	w.rw.RLock()
@@ -394,11 +398,12 @@ func (w invariantWorkspace) RunPackage(
 			pluginPath, pl.installed, pl.project != nil)
 		return nil, assert.AnError
 	}
-	return invariantProvider{path: pluginPath}, nil
+	return invariantProvider{path: pluginPath, params: params}, nil
 }
 
 type invariantProvider struct {
 	plugin.Provider
 
-	path string
+	path   string
+	params plugin.ParameterizeParameters
 }

@@ -32,7 +32,7 @@ import (
 )
 
 // ParamSpec describes a single parameter for an API operation.
-// JSON tags are part of the `describe --format=json` envelope contract
+// JSON tags are part of the `describe --output=json` envelope contract
 // (SchemaVersion 1).
 type ParamSpec struct {
 	Name        string   `json:"name"`
@@ -78,22 +78,22 @@ type Operation struct {
 	// SuccessContentTypes lists every content type declared on the primary
 	// 2xx response, in spec order. An endpoint that offers both
 	// `application/json` and `text/markdown` will carry both, which lets the
-	// dispatcher drive content negotiation via --format. The legacy
+	// dispatcher drive content negotiation via --output. The legacy
 	// ResponseContentType field is still populated with the first preferred
 	// entry so human/JSON describe output stays stable.
 	SuccessContentTypes []string
 	BodySchemaText      string
 	ResponseSchemaText  string
-	// Request/response schemas serialized with all $refs inlined, so `describe --format=json`
+	// Request/response schemas serialized with all $refs inlined, so `describe --output=json`
 	// consumers can walk the structure programmatically.
 	BodySchemaJSON     json.RawMessage
 	ResponseSchemaJSON json.RawMessage
-	// Markdown-rendered request body schema for --format=markdown and the TUI.
+	// Markdown-rendered request body schema for --output=markdown and the TUI.
 	BodySchemaMarkdown string
 	// InlineResponses carries every response that has a schema (both success and
 	// error). The primary success response is duplicated into the flat
 	// ResponseContentType/ResponseSchemaText/ResponseSchemaJSON fields above so
-	// the text and `--format=json` outputs both keep a stable primary body.
+	// the text and `--output=json` outputs both keep a stable primary body.
 	InlineResponses []ResponseSpec
 	// StockErrors lists response codes with no schema — docs renders these as a
 	// compact chip row.
@@ -106,13 +106,33 @@ type Operation struct {
 	// SupersededBy is the operationId of the replacement route when
 	// x-pulumi-route-property.SupersededBy is set on a deprecated op.
 	SupersededBy string
+
+	// hydrate fills the rendered schema fields (Body/Response SchemaText,
+	// SchemaMarkdown, SchemaJSON and the per-response copies in
+	// InlineResponses) on first ensureSchemas call. Rendering is deferred
+	// because it dominates spec-parse time and only `describe` reads these
+	// fields, for a single operation. nil once run, or when the Operation
+	// was built without a parsed spec (tests).
+	hydrate func(*Operation)
+}
+
+// ensureSchemas renders the schema-bearing fields of the operation.
+// Idempotent; must be called before reading BodySchemaText/Markdown/JSON,
+// ResponseSchemaText/JSON, or the schema fields of InlineResponses.
+func (o *Operation) ensureSchemas() {
+	if o.hydrate == nil {
+		return
+	}
+	h := o.hydrate
+	o.hydrate = nil
+	h(o)
 }
 
 // Index is the parsed OpenAPI spec with lookup aids.
 type Index struct {
 	Operations  []*Operation
 	ByKey       map[string]*Operation // "GET /api/user" -> op
-	SpecVersion string                // the spec's own info.version, surfaced in `list --format=json`
+	SpecVersion string                // the spec's own info.version, surfaced in `list --output=json`
 	// router is a gorilla/mux router with one named route per operation
 	// (route name == op.Key()). Routes are registered in specificity order
 	// consistent with the pulumi-service codegen
@@ -125,11 +145,12 @@ var methodPrecedence = map[string]int{
 }
 
 // LoadIndex returns the parsed OpenAPI spec, fetching it from Pulumi Cloud on
-// cache miss and writing the result to the per-user cache. Pass refresh=true
-// to force a re-fetch even when the cache has a copy. Warnings (stale-cache
-// fallback, cache-write failure) are written to warnW.
-func LoadIndex(ctx context.Context, warnW io.Writer, refresh bool) (*Index, error) {
-	data, err := ensureSpec(ctx, warnW, refresh)
+// cache miss and writing the result to the per-user cache. resolved supplies
+// the cloud URL and client used for the fetch. Pass refresh=true to force a
+// re-fetch even when the cache has a copy. Warnings (stale-cache fallback,
+// cache-write failure) are written to warnW.
+func LoadIndex(ctx context.Context, resolved *ResolvedContext, warnW io.Writer, refresh bool) (*Index, error) {
+	data, err := ensureSpec(ctx, resolved, warnW, refresh)
 	if err != nil {
 		return nil, err
 	}
@@ -257,20 +278,39 @@ func parseOperation(path, method string, op *v3high.Operation, renderer *schemaR
 		}
 		out.Params = append(out.Params, pp)
 	}
+	var bodySchema *base.Schema
 	if op.RequestBody != nil && op.RequestBody.Content != nil {
 		out.HasBody = true
 		out.BodyContentType = preferContentType(op.RequestBody.Content)
 		if out.BodyContentType != "" {
 			if ct, ok := op.RequestBody.Content.Get(out.BodyContentType); ok && ct != nil && ct.Schema != nil {
-				if resolved := ct.Schema.Schema(); resolved != nil {
-					out.BodySchemaText = renderer.renderBodySchema(resolved)
-					out.BodySchemaMarkdown = renderer.renderSchemaMarkdown(resolved)
-					out.BodySchemaJSON = schemaToJSON(resolved)
-				}
+				bodySchema = ct.Schema.Schema()
 			}
 		}
 	}
-	populateResponses(out, op, renderer)
+	respSchemas, primary := populateResponses(out, op)
+	out.hydrate = func(o *Operation) {
+		if bodySchema != nil {
+			o.BodySchemaText = renderer.renderBodySchema(bodySchema)
+			o.BodySchemaMarkdown = renderer.renderSchemaMarkdown(bodySchema)
+			o.BodySchemaJSON = schemaToJSON(bodySchema)
+		}
+		for i, schema := range respSchemas {
+			if schema == nil {
+				continue
+			}
+			r := &o.InlineResponses[i]
+			r.SchemaText = renderer.renderResponseSchema(schema)
+			r.SchemaMarkdown = renderer.renderSchemaMarkdown(schema)
+			r.SchemaJSON = schemaToJSON(schema)
+		}
+		// Mirror the primary response into the flat fields so the text
+		// and `--output=json` outputs both still see the "primary" body.
+		if primary >= 0 {
+			o.ResponseSchemaText = o.InlineResponses[primary].SchemaText
+			o.ResponseSchemaJSON = o.InlineResponses[primary].SchemaJSON
+		}
+	}
 	return out
 }
 
@@ -278,10 +318,16 @@ func parseOperation(path, method string, op *v3high.Operation, renderer *schemaR
 // `InlineResponses` (has a schema) vs `StockErrors` (no schema). The first
 // 2xx success response is also duplicated into the flat
 // ResponseContentType/ResponseSchemaText/ResponseSchemaJSON fields so the
-// `describe` text and `--format=json` outputs both have a primary body.
-func populateResponses(out *Operation, op *v3high.Operation, renderer *schemaRenderer) {
+// `describe` text and `--output=json` outputs both have a primary body.
+//
+// Schema rendering is deferred to Operation.ensureSchemas: the returned
+// slice carries the resolved schema for each InlineResponses entry (nil for
+// schemaless entries), and the int is the index of the primary response in
+// InlineResponses (-1 when none).
+func populateResponses(out *Operation, op *v3high.Operation) ([]*base.Schema, int) {
+	primary := -1
 	if op.Responses == nil {
-		return
+		return nil, primary
 	}
 
 	type codeEntry struct {
@@ -299,6 +345,7 @@ func populateResponses(out *Operation, op *v3high.Operation, renderer *schemaRen
 		entries = append(entries, codeEntry{status: "default", resp: op.Responses.Default})
 	}
 
+	var schemas []*base.Schema
 	for _, e := range entries {
 		if e.resp == nil {
 			continue
@@ -321,6 +368,7 @@ func populateResponses(out *Operation, op *v3high.Operation, renderer *schemaRen
 					Status:      e.status,
 					Description: e.resp.Description,
 				})
+				schemas = append(schemas, nil)
 			} else {
 				out.StockErrors = append(out.StockErrors, ErrorRef{
 					Status:      e.status,
@@ -330,41 +378,36 @@ func populateResponses(out *Operation, op *v3high.Operation, renderer *schemaRen
 			continue
 		}
 
-		spec := ResponseSpec{
-			Status:         e.status,
-			Description:    e.resp.Description,
-			ContentType:    ct,
-			SchemaText:     renderer.renderResponseSchema(resolved),
-			SchemaMarkdown: renderer.renderSchemaMarkdown(resolved),
-			SchemaJSON:     schemaToJSON(resolved),
-		}
-		out.InlineResponses = append(out.InlineResponses, spec)
+		out.InlineResponses = append(out.InlineResponses, ResponseSpec{
+			Status:      e.status,
+			Description: e.resp.Description,
+			ContentType: ct,
+		})
+		schemas = append(schemas, resolved)
 
-		// Mirror the first success response into the flat fields so the text
-		// and `--format=json` outputs both still see the "primary" body.
+		// Pick the first success response with a schema as the primary one.
 		// Also snapshot the full list of content types the spec declares for
-		// that response — the dispatcher uses it to drive --format-based
+		// that response — the dispatcher uses it to drive --output-based
 		// content negotiation.
-		if out.ResponseSchemaText == "" && isSuccessStatus(e.status) {
-			out.ResponseContentType = spec.ContentType
-			out.ResponseSchemaText = spec.SchemaText
-			out.ResponseSchemaJSON = spec.SchemaJSON
+		if primary < 0 && isSuccessStatus(e.status) {
+			primary = len(out.InlineResponses) - 1
+			out.ResponseContentType = ct
 			out.SuccessContentTypes = contentTypes(e.resp.Content)
 		}
 	}
 
 	// Fallback: if no success response had a schema, prefer the `default` block
 	// so the text and JSON outputs still surface something — matches prior behavior.
-	if out.ResponseSchemaText == "" {
-		for _, spec := range out.InlineResponses {
+	if primary < 0 {
+		for i, spec := range out.InlineResponses {
 			if spec.Status == "default" {
+				primary = i
 				out.ResponseContentType = spec.ContentType
-				out.ResponseSchemaText = spec.SchemaText
-				out.ResponseSchemaJSON = spec.SchemaJSON
 				break
 			}
 		}
 	}
+	return schemas, primary
 }
 
 func isSuccessStatus(s string) bool {

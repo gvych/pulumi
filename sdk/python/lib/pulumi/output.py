@@ -85,6 +85,9 @@ class Output(Generic[T_co]):
     dependency graph' to be created, which properly tracks the relationship between resources.
     """
 
+    # Keep non-private members in sync with outputMemberNames in
+    # pkg/codegen/python/gen_program_lower.go so programgen does not lift conflicting properties.
+
     _data: asyncio.Future[_OutputData[T_co]]
     """
     Single future that resolves to all Output state at once: the value, whether it is known,
@@ -151,18 +154,18 @@ class Output(Generic[T_co]):
     def _track(self) -> None:
         """Register _data with SETTINGS.outputs for lifecycle tracking."""
         with SETTINGS.lock:
-            SETTINGS.outputs.append(self._data)
+            SETTINGS.outputs.add(self._data)
 
         def cleanup(fut: "asyncio.Future[_OutputData[T_co]]") -> None:
             if fut.cancelled() or (fut.exception() is not None):
-                # if cancelled or error'd leave it in the deque to pick up at program exit
+                # if cancelled or error'd leave it in the set to pick up at program exit
                 return
-            # else remove it from the deque
+            # else remove it from the set
             with SETTINGS.lock:
                 try:
                     SETTINGS.outputs.remove(fut)
-                except ValueError:
-                    # if it's not in the deque then it's already been removed in wait_for_rpcs
+                except KeyError:
+                    # if it's not in the set then it's already been removed in wait_for_rpcs
                     pass
 
         self._data.add_done_callback(cleanup)
@@ -315,7 +318,7 @@ class Output(Generic[T_co]):
                 t_data = await transformed_as_output._data
                 return _OutputData(
                     resources=resources | t_data.resources,
-                    value=cast(U, t_data.value),
+                    value=t_data.value,
                     is_known=t_data.is_known,
                     is_secret=t_data.is_secret or is_secret,
                 )
@@ -334,10 +337,38 @@ class Output(Generic[T_co]):
             #  3. transformed is U. It is trivially known.
             return _OutputData(
                 resources=resources,
-                value=cast(U, transformed),
+                value=transformed,
                 is_known=True,
                 is_secret=is_secret,
             )
+
+        return Output._from_data(run())
+
+    def recover(self, func: Callable[[Exception], Input[T_co]]) -> "Output[T_co]":
+        """
+        Returns an Output that yields this Output's value, or — if this Output
+        faulted with an exception — the value produced by calling ``func``.
+
+        When recovery happens, the original faulted Output is removed from the
+        runtime's tracking set so it no longer causes the program to error at
+        exit. ``func`` is only invoked if this Output failed.
+
+        :param Callable[[Exception],Input[T_co]] func: A thunk producing a replacement value
+               (which may itself be an Input/Output) when this Output has faulted.
+        :return: An Output that never propagates the original failure.
+        :rtype: Output[T_co]
+        """
+
+        original = self._data
+
+        async def run() -> "_OutputData[T_co]":
+            try:
+                return await original
+            except Exception as exc:  # noqa: BLE001 catch blind exception
+                with SETTINGS.lock:
+                    SETTINGS.outputs.discard(original)
+                recovered = Output.from_input(func(exc))
+                return await recovered._data
 
         return Output._from_data(run())
 
@@ -433,7 +464,7 @@ class Output(Generic[T_co]):
                 # directly with no arguments.
                 lambda d: typ(**d) if d else typ()
             )
-            return cast(Output[U], o_typ)
+            return o_typ
 
         # Is a (non-empty) dict, list, or tuple? Recurse into the values within them.
         if val and isinstance(val, dict):

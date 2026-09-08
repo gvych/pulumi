@@ -16,8 +16,11 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -27,33 +30,25 @@ import (
 	"github.com/pulumi/pulumi/pkg/v3/backend"
 	"github.com/pulumi/pulumi/pkg/v3/backend/httpstate"
 	"github.com/pulumi/pulumi/pkg/v3/backend/httpstate/client"
+	cmdBackend "github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/backend"
 	"github.com/pulumi/pulumi/pkg/v3/display"
 	"github.com/pulumi/pulumi/pkg/v3/engine"
 	"github.com/pulumi/pulumi/pkg/v3/resource/deploy"
 	pkgWorkspace "github.com/pulumi/pulumi/pkg/v3/workspace"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/diag"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/diag/colors"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
-func TestPulumi_NewPulumiRejectsMissingDependencies(t *testing.T) {
+func TestPulumi_NewPulumiRejectsMissingWorkspace(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewPulumi(t.TempDir(), nil, nil, nil)
+	_, err := NewPulumi(t.TempDir(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "workspace")
-}
-
-func TestPulumi_NewPulumiRejectsNilBackend(t *testing.T) {
-	t.Parallel()
-
-	// Workspace present, backend nil — covers the second guard distinct from
-	// the workspace-only case above.
-	_, err := NewPulumi(t.TempDir(), &pkgWorkspace.MockContext{}, nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "backend")
 }
 
 func TestPulumi_NewPulumiHappyPath(t *testing.T) {
@@ -61,10 +56,9 @@ func TestPulumi_NewPulumiHappyPath(t *testing.T) {
 
 	cwd := t.TempDir()
 	ws := &pkgWorkspace.MockContext{}
-	be := newFakePulumiBackend()
 	sink := &PulumiSink{}
 
-	pu, err := NewPulumi(cwd, ws, be, sink)
+	pu, err := NewPulumi(cwd, ws, sink)
 	require.NoError(t, err)
 	require.NotNil(t, pu)
 
@@ -76,7 +70,6 @@ func TestPulumi_NewPulumiHappyPath(t *testing.T) {
 	assert.Equal(t, want, pu.Cwd)
 
 	assert.Same(t, ws, pu.Workspace)
-	assert.Same(t, be, pu.Backend)
 	assert.Same(t, sink, pu.Sink)
 }
 
@@ -98,34 +91,44 @@ func TestPulumi_InvokeRejectsBadJSON(t *testing.T) {
 	assert.Contains(t, err.Error(), "decoding")
 }
 
+// assertFailedResult checks that the handler's returned value is a pulumiResult
+// that self-describes the failure — Status="failed" plus the error text in Logs.
+func assertFailedResult(t *testing.T, value any, errSubstr string) {
+	t.Helper()
+	res, ok := value.(pulumiResult)
+	require.True(t, ok, "expected pulumiResult, got %T", value)
+	assert.Equal(t, "failed", res.Status)
+	assert.Contains(t, res.Logs, errSubstr)
+}
+
 func TestPulumi_RunRejectsMissingStackName(t *testing.T) {
 	t.Parallel()
 
 	p := &Pulumi{Cwd: t.TempDir()}
-	_, err := p.Invoke(t.Context(), "pulumi_preview",
+	value, err := p.Invoke(t.Context(), "pulumi_preview",
 		json.RawMessage(`{"project_name":"p","local_pulumi_dir":"/tmp"}`))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "stack_name is required")
+	assertFailedResult(t, value, "stack_name is required")
 }
 
 func TestPulumi_RunRejectsMissingLocalDir(t *testing.T) {
 	t.Parallel()
 
 	p := &Pulumi{Cwd: t.TempDir()}
-	_, err := p.Invoke(t.Context(), "pulumi_preview",
+	value, err := p.Invoke(t.Context(), "pulumi_preview",
 		json.RawMessage(`{"project_name":"p","stack_name":"dev"}`))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "local_pulumi_dir is required")
+	assertFailedResult(t, value, "local_pulumi_dir is required")
 }
 
 func TestPulumi_RunRejectsRelativeLocalDir(t *testing.T) {
 	t.Parallel()
 
 	p := &Pulumi{Cwd: t.TempDir()}
-	_, err := p.Invoke(t.Context(), "pulumi_preview",
+	value, err := p.Invoke(t.Context(), "pulumi_preview",
 		json.RawMessage(`{"project_name":"p","stack_name":"dev","local_pulumi_dir":"relative/path"}`))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "must be an absolute path")
+	assertFailedResult(t, value, "must be an absolute path")
 }
 
 func TestPulumi_RunRejectsEscapingLocalDir(t *testing.T) {
@@ -144,9 +147,9 @@ func TestPulumi_RunRejectsEscapingLocalDir(t *testing.T) {
 		"local_pulumi_dir": outside,
 	})
 	require.NoError(t, err)
-	_, err = p.Invoke(t.Context(), "pulumi_preview", args)
+	value, err := p.Invoke(t.Context(), "pulumi_preview", args)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "outside")
+	assertFailedResult(t, value, "outside")
 }
 
 func TestPulumi_RunRejectsMissingPulumiYaml(t *testing.T) {
@@ -162,9 +165,25 @@ func TestPulumi_RunRejectsMissingPulumiYaml(t *testing.T) {
 		"local_pulumi_dir": root,
 	})
 	require.NoError(t, err)
-	_, err = p.Invoke(t.Context(), "pulumi_preview", args)
+	value, err := p.Invoke(t.Context(), "pulumi_preview", args)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "Pulumi.yaml not found")
+	assertFailedResult(t, value, "Pulumi.yaml not found")
+}
+
+func TestFailedResult(t *testing.T) {
+	t.Parallel()
+
+	res, err := failedResult(
+		pulumiArgs{ProjectName: "proj", StackName: "dev"},
+		"/tmp/events.ndjson",
+		errors.New("kaboom"),
+	)
+	require.ErrorIs(t, err, errToolFailed)
+	assert.Equal(t, "failed", res.Status)
+	assert.Equal(t, "proj", res.ProjectName)
+	assert.Equal(t, "dev", res.StackName)
+	assert.Equal(t, "/tmp/events.ndjson", res.EventsFile)
+	assert.Equal(t, "error: kaboom\n", res.Logs)
 }
 
 func TestEnvValUnmarshal(t *testing.T) {
@@ -317,10 +336,9 @@ func TestOpSortRank(t *testing.T) {
 }
 
 // TestPulumi_InvokeRoutesPreviewAndUp confirms the method dispatch in Invoke
-// reaches both run() entry points. Both methods get past JSON decoding and
-// hit the same arg-validation rule (`local_pulumi_dir is required`) — the
-// fact that both succeed at decoding and produce that same downstream error
-// proves the switch wires both arms, not a single method via a fallthrough.
+// reaches both run() entry points. Observing the same downstream
+// arg-validation failure from each arm proves the switch wires both, not a
+// single method via a fallthrough.
 func TestPulumi_InvokeRoutesPreviewAndUp(t *testing.T) {
 	t.Parallel()
 
@@ -328,10 +346,149 @@ func TestPulumi_InvokeRoutesPreviewAndUp(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			t.Parallel()
 			p := &Pulumi{Cwd: t.TempDir()}
-			_, err := p.Invoke(t.Context(), method,
+			value, err := p.Invoke(t.Context(), method,
 				json.RawMessage(`{"project_name":"p","stack_name":"dev"}`))
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "local_pulumi_dir is required")
+			assertFailedResult(t, value, "local_pulumi_dir is required")
+		})
+	}
+}
+
+// newProjectDir creates a canonical sandbox dir containing a minimal Pulumi.yaml so
+// run() gets past its Pulumi.yaml existence check and into backend resolution.
+func newProjectDir(t *testing.T) string {
+	t.Helper()
+	dir, err := canonicalRoot(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, "Pulumi.yaml"), []byte("name: p\nruntime: nodejs\n"), 0o600))
+	return dir
+}
+
+// TestPulumi_Run_ResolvesBackendFromLiveEnv proves the tool resolves its backend
+// via cmdBackend.CurrentBackend against the live (post-applyEnvVars) environment, so
+// an agent-injected PULUMI_ACCESS_TOKEN is honored rather than a token frozen at neo
+// startup — keeping the tool's identity in lockstep with `pulumi preview`.
+//
+//nolint:paralleltest // mutates the global cmdBackend.DefaultLoginManager and process env
+func TestPulumi_Run_ResolvesBackendFromLiveEnv(t *testing.T) {
+	dir := newProjectDir(t)
+
+	// Ensure PULUMI_ACCESS_TOKEN is unset in the ambient environment (CI sets it) so the
+	// "previously unset is unset on restore" behavior is what we actually exercise below.
+	if orig, ok := os.LookupEnv("PULUMI_ACCESS_TOKEN"); ok {
+		require.NoError(t, os.Unsetenv("PULUMI_ACCESS_TOKEN"))
+		// t.Setenv can't express "restore the prior value" (there is no t.Unsetenv), so
+		// restore it ourselves.
+		t.Cleanup(func() { _ = os.Setenv("PULUMI_ACCESS_TOKEN", orig) }) //nolint:usetesting
+	}
+
+	var capturedToken string
+	var resolved bool
+	be := &backend.MockBackend{
+		ParseStackReferenceF: func(string) (backend.StackReference, error) {
+			resolved = true
+			// The agent-injected PULUMI_ACCESS_TOKEN must be visible here, proving the
+			// backend was resolved after applyEnvVars. Stop run() early with an error.
+			capturedToken = os.Getenv("PULUMI_ACCESS_TOKEN")
+			return nil, errors.New("stop after resolution")
+		},
+	}
+	prev := cmdBackend.DefaultLoginManager
+	cmdBackend.DefaultLoginManager = &cmdBackend.MockLoginManager{
+		CurrentF: func(ctx context.Context, ws pkgWorkspace.Context, sink diag.Sink,
+			url string, project *workspace.Project, setCurrent bool,
+		) (backend.Backend, error) {
+			return be, nil
+		},
+		LoginF: func(ctx context.Context, ws pkgWorkspace.Context, sink diag.Sink,
+			url string, project *workspace.Project, setCurrent bool,
+			insecure bool, color colors.Colorization,
+		) (backend.Backend, error) {
+			return be, nil
+		},
+	}
+	t.Cleanup(func() { cmdBackend.DefaultLoginManager = prev })
+
+	ws := &pkgWorkspace.MockContext{
+		ReadProjectF: func(_ string) (*workspace.Project, string, error) {
+			return &workspace.Project{Name: "p"}, dir, nil
+		},
+	}
+	p := &Pulumi{Cwd: dir, Workspace: ws}
+
+	args, err := json.Marshal(map[string]any{
+		"project_name":     "p",
+		"stack_name":       "dev",
+		"local_pulumi_dir": dir,
+		"environment_variables": map[string]any{
+			"PULUMI_ACCESS_TOKEN": map[string]any{"secret": "live-token"},
+		},
+	})
+	require.NoError(t, err)
+
+	value, err := p.Invoke(t.Context(), "pulumi_preview", args)
+	require.Error(t, err)
+	assert.True(t, resolved, "freshly resolved backend was never consulted")
+	assert.Equal(t, "live-token", capturedToken)
+	assertFailedResult(t, value, "parsing stack reference")
+	// The injected env var is restored after the call.
+	_, present := os.LookupEnv("PULUMI_ACCESS_TOKEN")
+	assert.False(t, present, "PULUMI_ACCESS_TOKEN should be restored after the tool call")
+}
+
+// TestPulumi_Run_PreviewAndUpResolveBackend proves both pulumi_preview and pulumi_up
+// share the same fresh backend resolution (they share run()).
+//
+//nolint:paralleltest // mutates the global cmdBackend.BackendInstance
+func TestPulumi_Run_PreviewAndUpResolveBackend(t *testing.T) {
+	for _, method := range []string{"pulumi_preview", "pulumi_up"} {
+		//nolint:paralleltest // mutates the global cmdBackend.DefaultLoginManager
+		t.Run(method, func(t *testing.T) {
+			dir := newProjectDir(t)
+
+			var resolved bool
+			be := &backend.MockBackend{
+				ParseStackReferenceF: func(string) (backend.StackReference, error) {
+					resolved = true
+					return nil, errors.New("stop after resolution")
+				},
+			}
+
+			prev := cmdBackend.DefaultLoginManager
+			cmdBackend.DefaultLoginManager = &cmdBackend.MockLoginManager{
+				CurrentF: func(ctx context.Context, ws pkgWorkspace.Context, sink diag.Sink,
+					url string, project *workspace.Project, setCurrent bool,
+				) (backend.Backend, error) {
+					return be, nil
+				},
+				LoginF: func(ctx context.Context, ws pkgWorkspace.Context, sink diag.Sink,
+					url string, project *workspace.Project, setCurrent bool,
+					insecure bool, color colors.Colorization,
+				) (backend.Backend, error) {
+					return be, nil
+				},
+			}
+			t.Cleanup(func() { cmdBackend.DefaultLoginManager = prev })
+
+			ws := &pkgWorkspace.MockContext{
+				ReadProjectF: func(_ string) (*workspace.Project, string, error) {
+					return &workspace.Project{Name: "p"}, dir, nil
+				},
+			}
+			p := &Pulumi{Cwd: dir, Workspace: ws}
+
+			args, err := json.Marshal(map[string]any{
+				"project_name":     "p",
+				"stack_name":       "dev",
+				"local_pulumi_dir": dir,
+			})
+			require.NoError(t, err)
+
+			value, err := p.Invoke(t.Context(), method, args)
+			require.Error(t, err)
+			assert.True(t, resolved, "backend was not resolved via CurrentBackend")
+			assertFailedResult(t, value, "parsing stack reference")
 		})
 	}
 }
@@ -777,21 +934,6 @@ func (f *fakeHTTPStack) StackIdentifier() client.StackIdentifier {
 	return client.StackIdentifier{}
 }
 
-// fakePulumiBackend is a backend.Backend used by NewPulumi happy-path test.
-// All cloud-specific calls are no-ops because NewPulumi only stores the
-// reference — it never dispatches anything against it at construction time.
-type fakePulumiBackend struct {
-	*backend.MockBackend
-}
-
-func newFakePulumiBackend() *fakePulumiBackend {
-	return &fakePulumiBackend{MockBackend: &backend.MockBackend{}}
-}
-
-// Compile-time assertions: fakeHTTPStack must satisfy httpstate.Stack so the
-// type assertion in autonamingStackContextFor succeeds. fakePulumiBackend
-// must satisfy backend.Backend.
-var (
-	_ httpstate.Stack = (*fakeHTTPStack)(nil)
-	_ backend.Backend = (*fakePulumiBackend)(nil)
-)
+// Compile-time assertion: fakeHTTPStack must satisfy httpstate.Stack so the
+// type assertion in autonamingStackContextFor succeeds.
+var _ httpstate.Stack = (*fakeHTTPStack)(nil)

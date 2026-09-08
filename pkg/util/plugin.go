@@ -12,18 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//nolint:revive // Legacy package name we don't want to change
 package util
 
 import (
 	"slices"
 
+	"github.com/blang/semver"
+
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
-// SetKnownPluginDownloadURL sets the PluginDownloadURL for the given PluginSpec if it's a known plugin.
-// Returns true if it filled in the URL.
+// knownLanguageRuntimes pins the release of each language runtime that is no longer
+// bundled with the `pulumi` binary and must be downloaded on demand.
+var knownLanguageRuntimes = map[string]semver.Version{
+	// renovate: datasource=github-releases depName=pulumi/pulumi-hcl extractVersion=^v(?<version>.+)$
+	"hcl": semver.MustParse("0.16.2"),
+}
+
+// SetKnownPluginDownloadURL fills in metadata on the given PluginDescriptor that the CLI
+// knows about for well-known plugins: a PluginDownloadURL for plugins hosted outside the
+// default locations, and a pinned Version for unbundled language runtimes. Returns true
+// if the descriptor names a plugin the CLI knows how to fetch.
 func SetKnownPluginDownloadURL(spec *workspace.PluginDescriptor) bool {
 	// If the download url is already set don't touch it
 	if spec.PluginDownloadURL != "" {
@@ -37,13 +47,11 @@ func SetKnownPluginDownloadURL(spec *workspace.PluginDescriptor) bool {
 		}
 	}
 
-	if spec.Kind == apitype.ConverterPlugin && spec.Name == "hcl" {
-		// The HCL converter lives in the pulumi-labs org rather than pulumi, and at a repository
-		// name (pulumi-hcl) that doesn't match the default pulumi-converter-<name> convention. We
-		// encode both pieces of information here so the auto-install machinery resolves the right
-		// release artifact.
-		spec.PluginDownloadURL = "github://api.github.com/pulumi-labs/pulumi-hcl"
-		return true
+	if spec.Kind == apitype.LanguagePlugin {
+		if version, ok := knownLanguageRuntimes[spec.Name]; ok && spec.Version == nil {
+			spec.Version = &version
+			return true
+		}
 	}
 
 	return false

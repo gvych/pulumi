@@ -23,7 +23,7 @@ jobs:
     name: gather-info
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           ref: ${{ inputs.ref }}
 
@@ -46,7 +46,7 @@ jobs:
   matrix:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           ref: ${{ inputs.ref }}
       - uses: actions/setup-go@v6
@@ -54,9 +54,14 @@ jobs:
           cache: true
           cache-dependency-path: pkg/go.sum
           go-version-file: pkg/go.mod
-      - uses: jdx/mise-action@v2
+      - uses: ./.github/actions/retry
+        env:
+          MISE_NPM_SHELL_OUT: "true"
         with:
-          experimental: true
+          action: jdx/mise-action@v2
+          with: |
+            experimental: true
+            cache_key_prefix: mise-npm-shell-out-v0
       - name: Install CLI
         run: SDKS='' make install
       - name: build matrix
@@ -124,7 +129,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
       - name: Check for changes
         id: check-changes
@@ -152,14 +157,16 @@ jobs:
     if: ${{ needs.sdk-check-release.outputs.nodejs-release == 'true' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
       - name: Make artifacts directory
         run: |
           mkdir -p artifacts.tmp
       - name: Download artifacts from previous step
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: ./.github/actions/retry
         with:
-          path: artifacts.tmp
+          action: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+          with: |
+            path: artifacts.tmp
       - name: Move artifacts to the right place
         run: |
           mkdir -p artifacts
@@ -196,7 +203,7 @@ jobs:
     if: ${{ needs.sdk-check-release.outputs.python-release == 'true' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
       - name: Set up Python ${{ fromJson(needs.matrix.outputs.version-set).python }}
         uses: actions/setup-python@v6
         with:
@@ -210,9 +217,11 @@ jobs:
         run: |
           mkdir -p artifacts.tmp
       - name: Download artifacts from previous step
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: ./.github/actions/retry
         with:
-          path: artifacts.tmp
+          action: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+          with: |
+            path: artifacts.tmp
       - name: Move artifacts to the right place
         run: |
           mkdir -p artifacts
@@ -238,7 +247,7 @@ jobs:
     needs: [sign, gather-info]
     steps:
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        uses: aws-actions/configure-aws-credentials@254c19bd240aabef8777f48595e9d2d7b972184b # v6
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-region: us-east-2
@@ -251,7 +260,7 @@ jobs:
         run: |
           mkdir -p artifacts.tmp
       - name: Download artifacts from previous step
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           path: artifacts.tmp
       - name: Remove performance test artifacts

@@ -858,7 +858,8 @@ export interface ResourceOptions {
 
     /**
      * If set, the providers Delete method will not be called for this resource
-     * if specified is being deleted as well.
+     * if specified is being deleted as well. If the named resource is being
+     * replaced, this resource will be replaced as well.
      */
     deletedWith?: Resource;
 
@@ -905,6 +906,11 @@ export interface CustomTimeouts {
      * The optional delete timeout represented as a string e.g. 5m, 40s, 1d.
      */
     delete?: string;
+
+    /**
+     * The optional read timeout represented as a string e.g. 5m, 40s, 1d.
+     */
+    read?: string;
 }
 
 /**
@@ -1116,6 +1122,10 @@ export interface ResourceHookOptions {
      * Run the hook during dry run (preview) operations. Defaults to false.
      */
     onDryRun?: boolean;
+    /**
+     * If true, errors from this hook are logged as warnings instead of failing the program.
+     */
+    ignoreErrors?: boolean;
 }
 
 /**
@@ -1270,9 +1280,10 @@ export class ErrorHook {
  * Binds {@link ResourceHook} instances to a resource. The resource hooks will
  * be invoked during certain step of the lifecycle of the resource.
  *
- * `before_${action}` hooks that raise an exception cause the action to fail.
- * `after_${action}` hooks that raise an exception will log a warning, but do
- * not cause the action or the deployment to fail.
+ * By default, an error from a `before_${action}` hook causes the action to fail.
+ * An error from an `after_${action}` hook fails the deployment. The resource
+ * operation itself has already succeeded, so its result is recorded in state.
+ * Set `ignoreErrors` on the hook to log a warning instead.
  *
  * When running `pulumi destroy`, `before_delete` and `after_delete` resource
  * hooks require the operation to run with `--run-program`, to ensure that the
@@ -1712,6 +1723,7 @@ export function mergeOptions(opts1: ResourceOptions | undefined, opts2: Resource
             "afterUpdate",
             "beforeDelete",
             "afterDelete",
+            "onError",
         ] as const;
         for (const hookType of hookTypes) {
             const destHooks = dest?.hooks?.[hookType];

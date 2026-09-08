@@ -274,6 +274,28 @@ message ProviderHandshakeRequest {
 
     // If true the engine will send `preview` to `Invoke` methods to let them know if the current operation is a preview or up.
     bool invoke_with_preview = 7;
+
+    // The target of a [](codegen.Mapper) service the provider can use to retrieve mappings from other ecosystems to
+    // Pulumi. May be empty on older engines.
+    optional string mapper_target = 8;
+
+    // The target of a [](codegen.Loader) service the provider can use to load the schemas of other Pulumi packages.
+    // May be empty on older engines.
+    optional string loader_target = 9;
+
+    // The target of a [](pulumirpc.PackageResolver) service the provider can use to resolve package specifications to
+    // concrete package dependencies. May be empty on older engines.
+    optional string resolver_target = 10;
+
+    // True if and only if the engine supports strings containing bytes that are not valid UTF-8, marshaled as objects
+    // carrying the byte string signature and a base64 encoding of the string's bytes. If true, the provider may
+    // return such values to the engine.
+    bool accepts_byte_string = 11;
+
+    // If true the engine populates `old_outputs` on `CheckRequest` for update-path Check calls. Older engines never
+    // set this field, so providers should treat an absent value as false and fall back to legacy behavior that does
+    // not rely on previously persisted outputs during Check.
+    bool sends_old_outputs_to_check = 12;
 }
 
 // `ProviderHandshakeResponse` is the type of responses sent by a [](pulumirpc.ResourceProvider.Handshake) call.
@@ -300,6 +322,11 @@ message ProviderHandshakeResponse {
     // confusion.
     reserved 5;
     reserved "pulumi_version_range";
+
+    // True if and only if the provider supports strings containing bytes that are not valid UTF-8, marshaled as
+    // objects carrying the byte string signature and a base64 encoding of the string's bytes. If true, the
+    // caller may pass such values to the provider.
+    bool accepts_byte_string = 6;
 }
 
 // `ParameterizeRequest` is the type of requests sent as part of a [](pulumirpc.ResourceProvider.Parameterize) call. A
@@ -392,7 +419,7 @@ message ConfigureRequest {
     //   "b": "{\"c\":\"hello\",\"d\":true}"
     // }
     // ```
-    map<string, string> variables = 1;
+    map<string, string> variables = 1 [deprecated = true];
 
     // A map of input properties for the provider.
     //
@@ -623,6 +650,11 @@ message CheckRequest {
         Mode mode = 2;
     }
     AutonamingOptions autonaming = 8;
+
+    // The previously persisted output properties of the resource, if any. Only populated by engines that advertise
+    // `sends_old_outputs_to_check` on the provider handshake, and only for Check calls that follow an existing
+    // resource state (i.e. not create or replace). Providers must not assume this is populated.
+    google.protobuf.Struct old_outputs = 9;
 }
 
 // `CheckResponse` is the type of responses sent by a [](pulumirpc.ResourceProvider.CheckConfig) or
@@ -871,6 +903,9 @@ message ReadRequest {
     // The old views for the resource being read. These will only be populated when the
     // [](pulumirpc.ResourceProvider.Read) call is being made as part of a refresh operation.
     repeated View old_views = 9;
+
+    // A timeout in seconds that the caller is prepared to wait for the operation to complete.
+    double timeout = 10;
 }
 
 // `ReadResponse` is the type of responses sent by a [](pulumirpc.ResourceProvider.Read) call. A `ReadResponse` contains
@@ -1072,6 +1107,10 @@ message ConstructRequest {
         // How long a caller is prepared to wait for a nested resource's [](pulumirpc.ResourceProvider.Delete) operation
         // to complete.
         string delete = 3;
+
+        // How long a caller is prepared to wait for a nested resource's [](pulumirpc.ResourceProvider.Read) operation
+        // to complete.
+        string read = 4;
     }
 
     // NOTE: execution context fields (project/stack/config/dryRun/parallel/monitorEndpoint/organization)

@@ -62,13 +62,22 @@ func TestRapidGenerateHCL2Definition(t *testing.T) {
 			if v.IsString() && !norm.NFC.IsNormalString(v.AsString()) {
 				return true
 			}
-			if !v.IsMap() {
+			if v.IsMap() {
+				for k := range v.AsMap().All {
+					if !norm.NFC.IsNormalString(k) {
+						return true
+					}
+				}
 				return false
 			}
-			for k := range v.AsMap().All {
-				if !norm.NFC.IsNormalString(k) {
-					return true
-				}
+			if v.IsAsset() {
+				a := v.AsAsset()
+				return !norm.NFC.IsNormalString(a.Text) ||
+					!norm.NFC.IsNormalString(a.Path) ||
+					!norm.NFC.IsNormalString(a.URI)
+			}
+			if v.IsArchive() {
+				return archiveHasNonNFC(v.AsArchive())
 			}
 			return false
 		}) {
@@ -78,12 +87,6 @@ func TestRapidGenerateHCL2Definition(t *testing.T) {
 			// and the spec doesn't mandate normalization, so this loses
 			// information silently. Skip non-NFC inputs until that is fixed.
 			t.Skip("inputs contain a non-NFC string; HCL round-trip silently NFC-normalizes")
-		}
-
-		if checkPropertyMap(sample.State.Inputs, func(p property.Value) bool {
-			return p.IsArchive() || p.IsAsset()
-		}) {
-			t.Skip("Assets & archives are not yet implemented")
 		}
 
 		if checkPropertyMap(sample.State.Inputs, func(p property.Value) bool {
@@ -110,21 +113,6 @@ func TestRapidGenerateHCL2Definition(t *testing.T) {
 		loader := &stubSchemaLoader{pkg: pkg}
 		importState := buildImportState(sample)
 
-		if ignoreChangesShadowsBoundName(sample, importState) {
-			// PCL binder bug: getDependencies (pkg/codegen/pcl/binder_nodes.go:133)
-			// walks the AST and resolves every identifier against the program's
-			// root scope, ignoring the per-attribute scope override that
-			// optionsScopes.GetScopeForAttribute installs for `ignoreChanges`
-			// (and friends). When an entry's bare-identifier name happens to
-			// match a top-level node (the resource itself or a snapshot
-			// resource), the walker registers a spurious dependency that
-			// bindNode then reports as "circular reference". Until the binder
-			// is fixed (see TestBindIgnoreChangesNameCollision when restored),
-			// skip cases the rapid generator constructs but a hand-written
-			// program would never produce.
-			t.Skip("ignoreChanges entry shadows a bound node name; PCL dep walker reports a spurious cycle")
-		}
-
 		block, _, err := GenerateHCL2Definition(loader, sample.State, importState)
 		require.NoError(t, err)
 
@@ -141,7 +129,7 @@ func TestRapidGenerateHCL2Definition(t *testing.T) {
 				parser.Diagnostics.Error(), text)
 		}
 
-		prog, diags, err := pcl.BindProgram(parser.Files, pcl.Loader(loader), pcl.AllowMissingVariables)
+		prog, diags, err := pcl.BindProgram(parser.Files, loader, pcl.AllowMissingVariables)
 		require.NoErrorf(t, err, "block:\n%s", text)
 		require.Falsef(t, diags.HasErrors(),
 			"bind diagnostics: %v\nblock:\n%s", diags.Error(), text)
@@ -155,6 +143,33 @@ func TestRapidGenerateHCL2Definition(t *testing.T) {
 		require.Truef(t, sample.State.Inputs.DeepEquals(gotInputs),
 			"inputs differ\nwant: %#v\ngot:  %#v\nblock:\n%s", sample.State.Inputs, gotInputs, text)
 	})
+}
+
+// archiveHasNonNFC reports whether a contains, transitively, any string that
+// is not in Unicode NFC form (asset text/path/uri, archive path/uri, or
+// archive entry keys).
+func archiveHasNonNFC(a property.Archive) bool {
+	if !norm.NFC.IsNormalString(a.Path) || !norm.NFC.IsNormalString(a.URI) {
+		return true
+	}
+	for k, entry := range a.Assets {
+		if !norm.NFC.IsNormalString(k) {
+			return true
+		}
+		switch entry := entry.(type) {
+		case property.Asset:
+			if !norm.NFC.IsNormalString(entry.Text) ||
+				!norm.NFC.IsNormalString(entry.Path) ||
+				!norm.NFC.IsNormalString(entry.URI) {
+				return true
+			}
+		case property.Archive:
+			if archiveHasNonNFC(entry) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkPropertyMap(m resource.PropertyMap, check func(property.Value) bool) bool {
@@ -204,27 +219,6 @@ func renderInputs(t require.TestingT, r *pcl.Resource) resource.PropertyMap {
 func hasSelectableResource(pkg *schema.Package) bool {
 	for _, r := range pkg.Resources {
 		if !r.IsProvider && !r.IsComponent {
-			return true
-		}
-	}
-	return false
-}
-
-// ignoreChangesShadowsBoundName reports whether any entry in
-// state.IgnoreChanges names a top-level bound node — either the state's own
-// resource or any snapshot resource that lives in the names table. Such
-// names are exactly the ones the PCL dep walker would resolve in the root
-// scope and turn into a spurious dependency edge.
-func ignoreChangesShadowsBoundName(sample *rapidimporter.Sample, importState ImportState) bool {
-	if len(sample.State.IgnoreChanges) == 0 {
-		return false
-	}
-	bound := map[string]bool{sample.State.URN.Name(): true}
-	for _, n := range importState.Names {
-		bound[n] = true
-	}
-	for _, c := range sample.State.IgnoreChanges {
-		if bound[c] {
 			return true
 		}
 	}

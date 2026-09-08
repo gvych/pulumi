@@ -262,6 +262,7 @@ export class CallbackServer implements ICallbackServer {
                     create: timeouts.getCreate(),
                     update: timeouts.getUpdate(),
                     delete: timeouts.getDelete(),
+                    read: timeouts.getRead(),
                 };
             }
             ropts.hooks = hookBindingFromProto(opts.getHooks());
@@ -329,6 +330,9 @@ export class CallbackServer implements ICallbackServer {
                         }
                         if (result.opts.customTimeouts.delete !== undefined) {
                             customTimeouts.setDelete(result.opts.customTimeouts.delete);
+                        }
+                        if (result.opts.customTimeouts.read !== undefined) {
+                            customTimeouts.setRead(result.opts.customTimeouts.read);
                         }
                         opts.setCustomTimeouts(customTimeouts);
                     }
@@ -438,6 +442,10 @@ export class CallbackServer implements ICallbackServer {
         };
         const uuid = randomUUID();
         this._callbacks.set(uuid, tryCb);
+        const monitor = this._monitor as any;
+        if (typeof monitor.recordTransformCallback === "function") {
+            monitor.recordTransformCallback(uuid, transform);
+        }
         const req = new Callback();
         req.setToken(uuid);
         req.setTarget(await this._target);
@@ -535,6 +543,10 @@ export class CallbackServer implements ICallbackServer {
         };
         const uuid = randomUUID();
         this._callbacks.set(uuid, tryCb);
+        const monitor = this._monitor as any;
+        if (typeof monitor.recordTransformCallback === "function") {
+            monitor.recordTransformCallback(uuid, transform);
+        }
         const req = new Callback();
         req.setToken(uuid);
         req.setTarget(await this._target);
@@ -617,6 +629,7 @@ export class CallbackServer implements ICallbackServer {
         req.setCallback(callback);
         req.setName(hook.name);
         req.setOnDryRun(hook.opts?.onDryRun ?? false);
+        req.setIgnoreErrors(hook.opts?.ignoreErrors ?? false);
 
         const done = rpcKeepAlive();
         return debuggablePromise(

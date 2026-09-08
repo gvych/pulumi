@@ -62,9 +62,9 @@ func TestWriteErrorEnvelope_NonInteractiveIsCompactJSON(t *testing.T) {
 
 func TestWriteErrorEnvelope_InteractiveIsHumanReadable(t *testing.T) {
 	t.Parallel()
-	apiErr := NewAPIError(cmdutil.ExitCodeError, ErrInvalidFlags, "--format=yaml is not supported").
-		WithField("format").
-		WithSuggestions("--format=json", "--format=table")
+	apiErr := NewAPIError(cmdutil.ExitCodeError, ErrInvalidFlags, "--output=yaml is not supported").
+		WithField("output").
+		WithSuggestions("--output=json", "--output=table")
 
 	var buf bytes.Buffer
 	require.NoError(t, WriteErrorEnvelope(&buf, apiErr, true))
@@ -73,11 +73,11 @@ func TestWriteErrorEnvelope_InteractiveIsHumanReadable(t *testing.T) {
 	// Plain text — must NOT be JSON.
 	assert.False(t, strings.HasPrefix(strings.TrimSpace(out), "{"),
 		"interactive output should be human text, not JSON")
-	assert.Contains(t, out, "error: --format=yaml is not supported")
-	assert.Contains(t, out, "field: format")
+	assert.Contains(t, out, "error: --output=yaml is not supported")
+	assert.Contains(t, out, "field: output")
 	assert.Contains(t, out, "Suggestions:")
-	assert.Contains(t, out, "- --format=json")
-	assert.Contains(t, out, "- --format=table")
+	assert.Contains(t, out, "- --output=json")
+	assert.Contains(t, out, "- --output=table")
 }
 
 func TestWriteErrorEnvelope_InteractiveHTTPStatus(t *testing.T) {
@@ -122,8 +122,8 @@ func TestRunWithEnvelope_ReturnsErrorNotExit(t *testing.T) {
 
 	// Contract: error is returned, not swallowed by os.Exit.
 	require.Error(t, got, "wrapper must return the error, not call os.Exit")
-	var returned *APIError
-	require.True(t, errors.As(got, &returned))
+	returned, ok := errors.AsType[*APIError](got)
+	require.True(t, ok)
 	assert.Equal(t, cmdutil.ExitCodeError, returned.ExitCode)
 	// Envelope was written, and Silent is flipped so DisplayErrorMessage won't duplicate.
 	assert.True(t, returned.Silent, "runWithEnvelope must mark the error Silent after writing the envelope")
@@ -143,8 +143,8 @@ func TestRunWithEnvelope_WrapsGenericError(t *testing.T) {
 	cmd.SetErr(&bytes.Buffer{})
 	got := wrapped(cmd, nil)
 
-	var apiErr *APIError
-	require.True(t, errors.As(got, &apiErr))
+	apiErr, ok := errors.AsType[*APIError](got)
+	require.True(t, ok)
 	assert.Equal(t, cmdutil.ExitInternalError, apiErr.ExitCode)
 	assert.True(t, apiErr.Silent)
 }

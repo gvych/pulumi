@@ -13,6 +13,7 @@ if sys.version_info >= (3, 11):
 else:
     from typing_extensions import NotRequired, TypedDict, TypeAlias
 from . import _utilities
+from . import outputs
 from ._enums import *
 from ._inputs import *
 
@@ -94,7 +95,7 @@ class Provider(pulumi.ProviderResource):
                  opts: Optional[pulumi.ResourceOptions] = None,
                  hash: pulumi.Input[Optional['HashKind']] = None,
                  password: pulumi.Input[Optional[_builtins.str]] = None,
-                 shared: pulumi.Input[Optional[Union['SharedArgs', 'SharedArgsDict']]] = None,
+                 shared: pulumi.Input[Optional[Union['SharedArgs', 'SharedArgsDict', 'outputs.Shared']]] = None,
                  user: pulumi.Input[Optional[_builtins.str]] = None,
                  __props__=None):
         """
@@ -132,7 +133,7 @@ class Provider(pulumi.ProviderResource):
                  opts: Optional[pulumi.ResourceOptions] = None,
                  hash: pulumi.Input[Optional['HashKind']] = None,
                  password: pulumi.Input[Optional[_builtins.str]] = None,
-                 shared: pulumi.Input[Optional[Union['SharedArgs', 'SharedArgsDict']]] = None,
+                 shared: pulumi.Input[Optional[Union['SharedArgs', 'SharedArgsDict', 'outputs.Shared']]] = None,
                  user: pulumi.Input[Optional[_builtins.str]] = None,
                  __props__=None):
         opts = pulumi.ResourceOptions.merge(_utilities.get_resource_opts_defaults(), opts)
@@ -145,7 +146,7 @@ class Provider(pulumi.ProviderResource):
 
             if hash is None and not opts.urn:
                 raise TypeError("Missing required property 'hash'")
-            __props__.__dict__["hash"] = pulumi.Output.from_input(hash).apply(pulumi.runtime.to_json) if hash is not None else None
+            __props__.__dict__["hash"] = hash
             if password is None:
                 password = (_utilities.get_env('FOO') or '')
             __props__.__dict__["password"] = None if password is None else pulumi.Output.secret(password)

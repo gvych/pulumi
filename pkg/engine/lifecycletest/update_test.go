@@ -21,15 +21,17 @@ import (
 	"strings"
 	"testing"
 
+	pkgresource "github.com/pulumi/pulumi/pkg/v3/resource"
+
 	"github.com/blang/semver"
 	"github.com/pulumi/pulumi/pkg/v3/engine"
 	. "github.com/pulumi/pulumi/pkg/v3/engine"
 	lt "github.com/pulumi/pulumi/pkg/v3/engine/lifecycletest/framework"
 	"github.com/pulumi/pulumi/pkg/v3/resource/deploy"
 	"github.com/pulumi/pulumi/pkg/v3/resource/deploy/deploytest"
+	"github.com/pulumi/pulumi/pkg/v3/resource/plugin"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/providers"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/plugin"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/urn"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 	pulumirpc "github.com/pulumi/pulumi/sdk/v3/proto/go"
@@ -77,7 +79,7 @@ func TestComponentResourceTypeAliasWithReadResource(t *testing.T) {
 		return nil
 	})
 
-	hostF := deploytest.NewPluginHostF(nil, nil, programF, loaders...)
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
 	p := &lt.TestPlan{
 		Options: lt.TestUpdateOptions{T: t, HostF: hostF},
 	}
@@ -125,7 +127,7 @@ func TestComponentResourceTypeAliasWithReadResource(t *testing.T) {
 		return nil
 	})
 
-	hostF2 := deploytest.NewPluginHostF(nil, nil, programF2, loaders...)
+	hostF2 := deploytest.NewPluginHostF(nil, nil, programF2, nil, nil, loaders...)
 	p2 := &lt.TestPlan{
 		Options: lt.TestUpdateOptions{T: t, HostF: hostF2},
 	}
@@ -149,13 +151,13 @@ func TestUpdateWithTargetedParentChildMarkedAsDelete(t *testing.T) {
 	snap := func() *deploy.Snapshot {
 		s := &deploy.Snapshot{}
 
-		resA := &resource.State{
+		resA := &pkgresource.State{
 			Type: "pkgA:m:typA",
 			URN:  p.NewURN("pkgA:m:typA", "resA", ""),
 		}
 		s.Resources = append(s.Resources, resA)
 
-		justAChild := &resource.State{
+		justAChild := &pkgresource.State{
 			Type:   "pkgA:m:typA",
 			URN:    "urn:pulumi:test::test::pkgA:m:typA$pkgA:m:typA::childA",
 			Custom: true,
@@ -179,7 +181,7 @@ func TestUpdateWithTargetedParentChildMarkedAsDelete(t *testing.T) {
 		return nil
 	})
 
-	host := deploytest.NewPluginHostF(nil, nil, program, loaders...)
+	host := deploytest.NewPluginHostF(nil, nil, program, nil, nil, loaders...)
 	opts := lt.TestUpdateOptions{
 		T:     t,
 		HostF: host,
@@ -229,7 +231,7 @@ func TestUpdateWithTargetedResourceChangingParent(t *testing.T) {
 	initialSnap := func() *deploy.Snapshot {
 		s := &deploy.Snapshot{}
 
-		prov := &resource.State{
+		prov := &pkgresource.State{
 			Type:   "pulumi:providers:pkgA",
 			URN:    p.NewProviderURN("pkgA", "prov", ""),
 			Custom: true,
@@ -240,14 +242,14 @@ func TestUpdateWithTargetedResourceChangingParent(t *testing.T) {
 		provRef, err := providers.NewReference(prov.URN, prov.ID)
 		require.NoError(t, err)
 
-		parent := &resource.State{
+		parent := &pkgresource.State{
 			Type:     "pkgA:m:typA",
 			URN:      p.NewURN("pkgA:m:typA", "parent", ""),
 			Provider: provRef.String(),
 		}
 		s.Resources = append(s.Resources, parent)
 
-		resA := &resource.State{
+		resA := &pkgresource.State{
 			Type:               "pkgA:m:typA",
 			URN:                p.NewURN("pkgA:m:typA", "resA", parent.URN),
 			Custom:             true,
@@ -287,7 +289,7 @@ func TestUpdateWithTargetedResourceChangingParent(t *testing.T) {
 		return nil
 	})
 
-	hostF := deploytest.NewPluginHostF(nil, nil, programF, loaders...)
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
 
 	opts := lt.TestUpdateOptions{
 		T:     t,
@@ -318,7 +320,7 @@ func TestTargetedUpdateWithProviderDependencyOnAliasedResource(t *testing.T) {
 	setupSnap := func() *deploy.Snapshot {
 		s := &deploy.Snapshot{}
 
-		provA := &resource.State{
+		provA := &pkgresource.State{
 			Type:   "pulumi:providers:pkgA",
 			URN:    "urn:pulumi:test-stack::test-project::pulumi:providers:pkgA::prov",
 			Custom: true,
@@ -329,7 +331,7 @@ func TestTargetedUpdateWithProviderDependencyOnAliasedResource(t *testing.T) {
 		provRef, err := providers.NewReference(provA.URN, provA.ID)
 		require.NoError(t, err)
 
-		parent := &resource.State{
+		parent := &pkgresource.State{
 			Type:     "pkgA:index:Component",
 			URN:      "urn:pulumi:test-stack::test-project::pkgA:index:Component::parent",
 			Custom:   false,
@@ -337,7 +339,7 @@ func TestTargetedUpdateWithProviderDependencyOnAliasedResource(t *testing.T) {
 		}
 		s.Resources = append(s.Resources, parent)
 
-		child := &resource.State{
+		child := &pkgresource.State{
 			Type:     "pkgA:index:Res",
 			URN:      "urn:pulumi:test-stack::test-project::pkgA:index:Component$pkgA:index:Res::child",
 			Custom:   true,
@@ -347,7 +349,7 @@ func TestTargetedUpdateWithProviderDependencyOnAliasedResource(t *testing.T) {
 		}
 		s.Resources = append(s.Resources, child)
 
-		provB := &resource.State{
+		provB := &pkgresource.State{
 			Type:   "pulumi:providers:pkgB",
 			URN:    "urn:pulumi:test-stack::test-project::pulumi:providers:pkgB::provB",
 			Custom: true,
@@ -402,7 +404,7 @@ func TestTargetedUpdateWithProviderDependencyOnAliasedResource(t *testing.T) {
 		return nil
 	})
 
-	hostF := deploytest.NewPluginHostF(nil, nil, programF, loaders...)
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
 	opts := lt.TestUpdateOptions{
 		T:             t,
 		HostF:         hostF,
@@ -431,7 +433,7 @@ func TestUpdateDeletedWithResourceDependedsOnDeleteResource(t *testing.T) {
 	snap := func() *deploy.Snapshot {
 		s := &deploy.Snapshot{}
 
-		provA := &resource.State{
+		provA := &pkgresource.State{
 			Type:   "pulumi:providers:pkgA",
 			URN:    p.NewProviderURN("pkgA", "provA", ""),
 			Custom: true,
@@ -442,7 +444,7 @@ func TestUpdateDeletedWithResourceDependedsOnDeleteResource(t *testing.T) {
 		provRefA, err := providers.NewReference(provA.URN, provA.ID)
 		require.NoError(t, err)
 
-		resA := &resource.State{
+		resA := &pkgresource.State{
 			Type:     "pkgA:m:typA",
 			URN:      p.NewURN("pkgA:m:typA", "resA", ""),
 			Custom:   false,
@@ -451,7 +453,7 @@ func TestUpdateDeletedWithResourceDependedsOnDeleteResource(t *testing.T) {
 		}
 		s.Resources = append(s.Resources, resA)
 
-		provB := &resource.State{
+		provB := &pkgresource.State{
 			Type:        "pulumi:providers:pkgB",
 			URN:         p.NewProviderURN("pkgB", "provB", ""),
 			Custom:      true,
@@ -485,7 +487,7 @@ func TestUpdateDeletedWithResourceDependedsOnDeleteResource(t *testing.T) {
 		return nil
 	})
 
-	hostF := deploytest.NewPluginHostF(nil, nil, programF, loaders...)
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
 	opts := lt.TestUpdateOptions{
 		T:     t,
 		HostF: hostF,
@@ -498,10 +500,6 @@ func TestUpdateDeletedWithResourceDependedsOnDeleteResource(t *testing.T) {
 func TestPendingReplacementUpdateSnapshotIntegrity(t *testing.T) {
 	t.Parallel()
 
-	// TODO[pulumi/pulumi#21700]: Fix the underlying issue and re-enable this test. Note that this test is flaky,
-	// so you need to run it with `-count=1000` to make sure you see the failure.
-	t.Skip("Skipping test due to underlying panic")
-
 	p := &lt.TestPlan{
 		Project: "test-project",
 		Stack:   "test-stack",
@@ -511,7 +509,7 @@ func TestPendingReplacementUpdateSnapshotIntegrity(t *testing.T) {
 	setupSnap := func() *deploy.Snapshot {
 		s := &deploy.Snapshot{}
 
-		provA := &resource.State{
+		provA := &pkgresource.State{
 			Type:   "pulumi:providers:pkgA",
 			URN:    "urn:pulumi:test-stack::test-project::pulumi:providers:pkgA::provA",
 			Custom: true,
@@ -522,7 +520,7 @@ func TestPendingReplacementUpdateSnapshotIntegrity(t *testing.T) {
 		provRef, err := providers.NewReference(provA.URN, provA.ID)
 		require.NoError(t, err)
 
-		resA := &resource.State{
+		resA := &pkgresource.State{
 			Type:               "pkgA:m:typA",
 			URN:                "urn:pulumi:test-stack::test-project::pkgA:m:typA::resA",
 			Custom:             true,
@@ -557,7 +555,7 @@ func TestPendingReplacementUpdateSnapshotIntegrity(t *testing.T) {
 		return nil
 	})
 
-	hostF := deploytest.NewPluginHostF(nil, nil, programF, loaders...)
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
 	opts := lt.TestUpdateOptions{
 		T:     t,
 		HostF: hostF,
@@ -598,7 +596,7 @@ func TestUntargetedComponentResource(t *testing.T) {
 
 					return plugin.ConstructResponse{
 						URN:     resp.URN,
-						Outputs: outs,
+						Outputs: resource.FromResourcePropertyMap(outs),
 					}, nil
 				},
 			}, nil
@@ -619,7 +617,7 @@ func TestUntargetedComponentResource(t *testing.T) {
 
 		return nil
 	})
-	hostF := deploytest.NewPluginHostF(nil, nil, programF, loaders...)
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
 
 	opts := lt.TestUpdateOptions{T: t, HostF: hostF}
 	snap, err := lt.TestOp(Update).RunStep(p.GetProject(), p.GetTarget(t, nil), opts, false, p.BackendClient, nil, "0")
@@ -643,9 +641,6 @@ func TestUntargetedComponentResource(t *testing.T) {
 func TestTargetedUpdateRefreshUnknownChildProvider(t *testing.T) {
 	t.Parallel()
 
-	// TODO[pulumi/pulumi#22511]: Fix the underlying issue and re-enable this test.
-	t.Skip("Skipping: targeted update with refresh produces unknown provider reference for child providers")
-
 	p := &lt.TestPlan{
 		Project: "test-project",
 		Stack:   "test-stack",
@@ -658,7 +653,7 @@ func TestTargetedUpdateRefreshUnknownChildProvider(t *testing.T) {
 	snap := func() *deploy.Snapshot {
 		s := &deploy.Snapshot{}
 
-		comp := &resource.State{
+		comp := &pkgresource.State{
 			Type:   "pkgA:index:Component",
 			URN:    "urn:pulumi:test-stack::test-project::pkgA:index:Component::comp",
 			Custom: false,
@@ -666,7 +661,7 @@ func TestTargetedUpdateRefreshUnknownChildProvider(t *testing.T) {
 		s.Resources = append(s.Resources, comp)
 
 		// Child provider parented under the component.
-		childProv := &resource.State{
+		childProv := &pkgresource.State{
 			Type:   "pulumi:providers:pkgB",
 			URN:    "urn:pulumi:test-stack::test-project::pkgA:index:Component$pulumi:providers:pkgB::childProv",
 			Custom: true,
@@ -681,7 +676,7 @@ func TestTargetedUpdateRefreshUnknownChildProvider(t *testing.T) {
 		// Resource using child provider, parented under the component.
 		resAURN := "urn:pulumi:test-stack::test-project::" +
 			"pkgA:index:Component$pkgB:index:ResA::resA"
-		resA := &resource.State{
+		resA := &pkgresource.State{
 			Type:     "pkgB:index:ResA",
 			URN:      resource.URN(resAURN),
 			Custom:   false,
@@ -727,10 +722,144 @@ func TestTargetedUpdateRefreshUnknownChildProvider(t *testing.T) {
 
 	targetURN := "urn:pulumi:test-stack::test-project::" +
 		"pkgA:index:Component$pkgB:index:ResA::resA"
-	hostF := deploytest.NewPluginHostF(nil, nil, programF, loaders...)
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
 	opts := lt.TestUpdateOptions{
 		T:     t,
 		HostF: hostF,
+		UpdateOptions: engine.UpdateOptions{
+			Refresh: true,
+			Targets: deploy.NewUrnTargets([]string{targetURN}),
+		},
+	}
+
+	_, err := lt.TestOp(engine.Update).RunStep(
+		p.GetProject(), p.GetTarget(t, snap), opts, false, p.BackendClient, nil, "1")
+	require.NoError(t, err)
+}
+
+// TestTargetedUpdateRefreshWithDeletedParent reproduces a fuzz-found snapshot
+// integrity error where a targeted update with refresh runs against a snapshot
+// that contains a top-level component resource marked for deletion which has
+// children. The rebuilt snapshot orders the deleted parent after its children,
+// violating the invariant that a parent resource must precede its children.
+//
+// Reproducer for the fuzz failure at:
+//
+//	cd pkg && PULUMI_LIFECYCLE_TEST_FUZZ=1 go test ./engine/lifecycletest \
+//	  -run '^TestFuzz$' -tags all -rapid.seed=11828830533255979657 -count=1 -v
+func TestTargetedUpdateRefreshWithDeletedParent(t *testing.T) {
+	t.Parallel()
+
+	// TODO[pulumi/pulumi#22923]: Fix the underlying issue and re-enable this test.
+	t.Skip("Skipping: targeted update with refresh reorders a deleted parent after its children")
+
+	p := &lt.TestPlan{
+		Project: "test-project",
+		Stack:   "test-stack",
+	}
+
+	snap := func() *deploy.Snapshot {
+		s := &deploy.Snapshot{}
+
+		prov := &pkgresource.State{
+			Type:   "pulumi:providers:pkgA",
+			URN:    "urn:pulumi:test-stack::test-project::pulumi:providers:pkgA::prov",
+			Custom: true,
+			ID:     "id-prov",
+		}
+		s.Resources = append(s.Resources, prov)
+
+		provRef, err := providers.NewReference(prov.URN, prov.ID)
+		require.NoError(t, err)
+
+		// A top-level custom resource that the target component is parented under.
+		parentA := &pkgresource.State{
+			Type:           "pkgA:m:TypeA",
+			URN:            "urn:pulumi:test-stack::test-project::pkgA:m:TypeA::res-shared",
+			Custom:         true,
+			ID:             "id-parentA",
+			Provider:       provRef.String(),
+			RetainOnDelete: true,
+		}
+		s.Resources = append(s.Resources, parentA)
+
+		// The targeted component resource, parented under parentA.
+		target := &pkgresource.State{
+			Type:           "pkgA:m:TypeB",
+			URN:            "urn:pulumi:test-stack::test-project::pkgA:m:TypeA$pkgA:m:TypeB::res-target",
+			Custom:         false,
+			Provider:       provRef.String(),
+			Parent:         parentA.URN,
+			RetainOnDelete: true,
+		}
+		s.Resources = append(s.Resources, target)
+
+		// A separate, top-level component resource marked for deletion. This
+		// shares a name with the target but has a different URN.
+		deletedParent := &pkgresource.State{
+			Type:           "pkgA:m:TypeB",
+			URN:            "urn:pulumi:test-stack::test-project::pkgA:m:TypeB::res-target",
+			Custom:         false,
+			Delete:         true,
+			Provider:       provRef.String(),
+			RetainOnDelete: true,
+		}
+		s.Resources = append(s.Resources, deletedParent)
+
+		// A child of the deleted parent that is also marked for deletion. This
+		// shares a name with parentA but has a different URN.
+		deletedChild := &pkgresource.State{
+			Type:     "pkgA:m:TypeA",
+			URN:      "urn:pulumi:test-stack::test-project::pkgA:m:TypeB$pkgA:m:TypeA::res-shared",
+			Custom:   true,
+			Delete:   true,
+			ID:       "id-deletedChild",
+			Provider: provRef.String(),
+			Parent:   deletedParent.URN,
+		}
+		s.Resources = append(s.Resources, deletedChild)
+
+		return s
+	}()
+	require.NoError(t, snap.VerifyIntegrity(), "initial snapshot is not valid")
+
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("pkgA", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{}, nil
+		}),
+	}
+
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, monitor *deploytest.ResourceMonitor) error {
+		prov, err := monitor.RegisterResource("pulumi:providers:pkgA", "prov", true, deploytest.ResourceOptions{})
+		require.NoError(t, err)
+
+		provRef, err := providers.NewReference(prov.URN, prov.ID)
+		require.NoError(t, err)
+
+		_, err = monitor.RegisterResource("pkgA:m:TypeA", "res-shared", true, deploytest.ResourceOptions{
+			Provider:       provRef.String(),
+			RetainOnDelete: new(true),
+		})
+		require.NoError(t, err)
+
+		// Re-register the resource that matches the deleted top-level component
+		// in the snapshot. The targeted nested component is not re-registered
+		// and so will be marked for deletion during the targeted update.
+		_, err = monitor.RegisterResource("pkgA:m:TypeB", "res-target", false, deploytest.ResourceOptions{
+			Provider:       provRef.String(),
+			RetainOnDelete: new(true),
+		})
+		require.NoError(t, err)
+
+		return nil
+	})
+
+	targetURN := "urn:pulumi:test-stack::test-project::pkgA:m:TypeA$pkgA:m:TypeB::res-target"
+	hostF := deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...)
+	opts := lt.TestUpdateOptions{
+		T:                t,
+		HostF:            hostF,
+		SkipDisplayTests: true,
 		UpdateOptions: engine.UpdateOptions{
 			Refresh: true,
 			Targets: deploy.NewUrnTargets([]string{targetURN}),

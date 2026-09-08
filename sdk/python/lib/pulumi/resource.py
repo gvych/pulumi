@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 class CustomTimeouts:
     """
     CustomTimeouts allows specifying custom timeouts for resource operations. Timeouts can
-    be specified separately for create, update, and delete operations.
+    be specified separately for create, update, delete, and read operations.
     """
 
     create: Optional[str]
@@ -69,15 +69,22 @@ class CustomTimeouts:
     delete is the optional delete timout represented as a string e.g. 5m, 40s, 1d.
     """
 
+    read: Optional[str]
+    """
+    read is the optional read timout represented as a string e.g. 5m, 40s, 1d.
+    """
+
     def __init__(
         self,
         create: Optional[str] = None,
         update: Optional[str] = None,
         delete: Optional[str] = None,
+        read: Optional[str] = None,
     ) -> None:
         self.create = create
         self.update = update
         self.delete = delete
+        self.read = read
 
 
 ROOT_STACK_RESOURCE = None
@@ -474,7 +481,8 @@ class ResourceOptions:
     deleted_with: Optional["Resource"]
     """
     If set, the providers Delete method will not be called for this resource
-    if specified resource is being deleted as well.
+    if specified resource is being deleted as well. If the named resource is
+    being replaced, this resource will be replaced as well.
     """
 
     replace_with: Optional[list["Resource"]]
@@ -571,7 +579,8 @@ class ResourceOptions:
                rarely be used.
         :param Optional[bool] retain_on_delete: If set to True, the providers Delete method will not be called for this resource.
         :param Optional[Resource] deleted_with: If set, the providers Delete method will not be called for this resource
-               if specified resource is being deleted as well.
+               if specified resource is being deleted as well. If the named resource is being replaced, this resource
+               will be replaced as well.
         :param Optional[List[Resource]] replace_with: If set, this resource will also be replaced whenever any of the provided resources are replaced.
         :param Optional[ResourceHookBinding] hooks: Optional resource hooks to bind to this resource. The hooks will be
                 invoked during certain step of the lifecycle of the resource.

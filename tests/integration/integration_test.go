@@ -44,6 +44,7 @@ import (
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/fsutil"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 	"github.com/pulumi/pulumi/sdk/v3/python/toolchain"
+	"github.com/pulumi/pulumi/tests/testutil"
 )
 
 // TestStackTagValidation verifies various error scenarios related to stack names and tags.
@@ -220,7 +221,7 @@ func TestConfigPaths(t *testing.T) {
 }
 
 func testDestroyStackRef(e *ptesting.Environment, organization string) {
-	e.ImportDirectory("large_resource/nodejs")
+	e.ImportDirectory("empty/nodejs")
 
 	stackName, err := resource.NewUniqueHex("rm-test-", 8, -1)
 	contract.AssertNoErrorf(err, "resource.NewUniqueHex should not fail with no maximum length is set")
@@ -232,14 +233,13 @@ func testDestroyStackRef(e *ptesting.Environment, organization string) {
 		e.RunCommand("pulumi", "stack", "init", stackName)
 	}
 
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
-	e.RunCommandWithRetry("yarn", "install")
+	e.InstallDependencies()
 
 	e.RunCommand("pulumi", "up", "--skip-preview", "--yes")
 	e.CWD = os.TempDir()
 	stackRef := stackName
 	if organization != "" {
-		stackRef = organization + "/large_resource_js/" + stackName
+		stackRef = organization + "/emptyjs/" + stackName
 	}
 
 	e.RunCommand("pulumi", "destroy", "--skip-preview", "--yes", "-s", stackRef)
@@ -262,7 +262,10 @@ func TestDestroyStackRef_LocalNonProject_NewEnv(t *testing.T) {
 	e := ptesting.NewEnvironment(t)
 	defer e.DeleteIfNotFailed()
 
-	e.Env = []string{"PULUMI_DIY_BACKEND_LEGACY_LAYOUT=true"}
+	e.Env = []string{
+		"PULUMI_DIY_BACKEND_LEGACY_LAYOUT=true",
+		"PULUMI_DIY_BACKEND_IGNORE_DEPRECATION_ERROR=true",
+	}
 	e.RunCommand("pulumi", "login", "--cloud-url", e.LocalURL())
 	testDestroyStackRef(e, "")
 }
@@ -273,7 +276,10 @@ func TestDestroyStackRef_LocalNonProject_OldEnv(t *testing.T) {
 	e := ptesting.NewEnvironment(t)
 	defer e.DeleteIfNotFailed()
 
-	e.Env = []string{"PULUMI_SELF_MANAGED_STATE_LEGACY_LAYOUT=true"}
+	e.Env = []string{
+		"PULUMI_SELF_MANAGED_STATE_LEGACY_LAYOUT=true",
+		"PULUMI_DIY_BACKEND_IGNORE_DEPRECATION_ERROR=true",
+	}
 	e.RunCommand("pulumi", "login", "--cloud-url", e.LocalURL())
 	testDestroyStackRef(e, "")
 }
@@ -394,8 +400,7 @@ func TestExcludeProtected(t *testing.T) {
 
 	e.RunCommand("pulumi", "stack", "init", "dev")
 
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
-	e.RunCommandWithRetry("yarn", "install")
+	e.InstallDependencies()
 
 	e.RunCommand("pulumi", "up", "--skip-preview", "--yes")
 
@@ -850,7 +855,6 @@ func testConstructProviderPropagation(t *testing.T, lang string, deps []string) 
 		testDir      = "construct_component_provider_propagation"
 		componentDir = "testcomponent-go"
 	)
-	runComponentSetup(t, testDir)
 
 	integration.ProgramTest(t, &integration.ProgramTestOptions{
 		Dir:          filepath.Join(testDir, lang),
@@ -892,7 +896,6 @@ func testConstructResourceOptions(t *testing.T, dir string, deps []string) {
 		testDir      = "construct_component_resource_options"
 		componentDir = "testcomponent-go"
 	)
-	runComponentSetup(t, testDir)
 
 	validate := func(t *testing.T, resources []apitype.ResourceV3) {
 		urns := make(map[string]resource.URN) // name => URN
@@ -951,7 +954,7 @@ func testConstructResourceOptions(t *testing.T, dir string, deps []string) {
 }
 
 func testProjectRename(e *ptesting.Environment, organization string) {
-	e.ImportDirectory("large_resource/nodejs")
+	e.ImportDirectory("empty/nodejs")
 
 	stackName, err := resource.NewUniqueHex("rm-test-", 8, -1)
 	contract.AssertNoErrorf(err, "resource.NewUniqueHex should not fail with no maximum length is set")
@@ -963,11 +966,10 @@ func testProjectRename(e *ptesting.Environment, organization string) {
 		e.RunCommand("pulumi", "stack", "init", stackName)
 	}
 
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
-	e.RunCommandWithRetry("yarn", "install")
+	e.InstallDependencies()
 
 	e.RunCommand("pulumi", "up", "--skip-preview", "--yes")
-	newProjectName := "new_large_resource_js"
+	newProjectName := "new_emptyjs"
 	stackRef := organization + "/" + newProjectName + "/" + stackName
 
 	e.RunCommand("pulumi", "stack", "rename", stackRef)
@@ -1024,7 +1026,7 @@ func TestParentRename_issue13179(t *testing.T) {
 			"github.com/pulumi/pulumi/sdk/v3",
 		},
 		LocalProviders: []integration.LocalDependency{
-			{Package: "testprovider", Path: filepath.Join("..", "testprovider")},
+			{Package: "testprovider", Path: testutil.TestProviderDir(t)},
 		},
 		// Only run up:
 		SkipRefresh: true,
@@ -1057,11 +1059,11 @@ func TestParentRename_issue13179(t *testing.T) {
 
 func testStackRmConfig(e *ptesting.Environment, organization string) {
 	// We need to create two projects for this test
-	goDir := filepath.Join(e.RootPath, "large_resource_go")
+	goDir := filepath.Join(e.RootPath, "emptygo")
 	err := os.Mkdir(goDir, 0o700)
 	require.NoError(e, err)
 
-	jsDir := filepath.Join(e.RootPath, "large_resource_js")
+	jsDir := filepath.Join(e.RootPath, "emptyjs")
 	err = os.Mkdir(jsDir, 0o700)
 	require.NoError(e, err)
 
@@ -1071,20 +1073,20 @@ func testStackRmConfig(e *ptesting.Environment, organization string) {
 	qualifiedStackName := fmt.Sprintf("%s/%s", organization, stackName)
 	// Create a stack in the go project
 	e.CWD = goDir
-	e.ImportDirectory("large_resource/go")
+	e.ImportDirectory("empty/go")
 	e.RunCommand("pulumi", "stack", "init", qualifiedStackName)
 	// Create a config value to ensure there's a Pulumi.<name>.yaml file.
 	e.RunCommand("pulumi", "config", "set", "key", "value")
 
 	// Now create the js project
 	e.CWD = jsDir
-	e.ImportDirectory("large_resource/nodejs")
+	e.ImportDirectory("empty/nodejs")
 	e.RunCommand("pulumi", "stack", "init", qualifiedStackName)
 	// Create a config value to ensure there's a Pulumi.<name>.yaml file.
 	e.RunCommand("pulumi", "config", "set", "key", "value")
 
 	// Now try and remove the go stack while still in the js directory
-	stackRef := organization + "/large_resource_go/" + stackName
+	stackRef := organization + "/emptygo/" + stackName
 	e.RunCommand("pulumi", "stack", "rm", "--yes", "-s", stackRef)
 
 	// And check that Pulumi.<name>.yaml file is still there for the js project
@@ -1135,11 +1137,11 @@ func TestAdvisoryPolicyPack(t *testing.T) {
 	_, _, err = e.GetCommandResultsIn(filepath.Join(e.CWD, "advisory_policy_pack"), "npm", "install")
 	require.NoError(t, err)
 
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
-	e.RunCommandWithRetry("yarn", "install")
+	e.InstallDependencies()
 
 	stdout, _, err := e.GetCommandResults(
-		"pulumi", "up", "--skip-preview", "--yes", "--policy-pack", "advisory_policy_pack")
+		"pulumi", "up", "--skip-preview", "--yes", "--policy-pack", "advisory_policy_pack",
+	)
 	require.NoError(t, err)
 	assert.Contains(t, stdout, "Failing advisory policy pack for testing\n          foobar")
 }
@@ -1162,11 +1164,11 @@ func TestMandatoryPolicyPack(t *testing.T) {
 	_, _, err = e.GetCommandResultsIn(filepath.Join(e.CWD, "mandatory_policy_pack"), "npm", "install")
 	require.NoError(t, err)
 
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
-	e.RunCommandWithRetry("yarn", "install")
+	e.InstallDependencies()
 
 	stdout, _, err := e.GetCommandResults(
-		"pulumi", "up", "--skip-preview", "--yes", "--policy-pack", "mandatory_policy_pack")
+		"pulumi", "up", "--skip-preview", "--yes", "--policy-pack", "mandatory_policy_pack",
+	)
 	assert.Error(t, err)
 	assert.Contains(t, stdout, "error: update failed")
 	assert.Contains(t, stdout, "❌ typescript@v0.0.1 (local: mandatory_policy_pack)")
@@ -1190,11 +1192,11 @@ func TestBunMandatoryPolicyPack(t *testing.T) {
 	_, _, err = e.GetCommandResultsIn(filepath.Join(e.CWD, "bun_mandatory_policy_pack"), "bun", "install")
 	require.NoError(t, err)
 
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
-	e.RunCommandWithRetry("yarn", "install")
+	e.InstallDependencies()
 
 	stdout, _, err := e.GetCommandResults(
-		"pulumi", "up", "--skip-preview", "--yes", "--policy-pack", "bun_mandatory_policy_pack")
+		"pulumi", "up", "--skip-preview", "--yes", "--policy-pack", "bun_mandatory_policy_pack",
+	)
 	assert.Error(t, err)
 	assert.Contains(t, stdout, "error: update failed")
 	assert.Contains(t, stdout, "❌ bun@v0.0.1 (local: bun_mandatory_policy_pack)")
@@ -1220,8 +1222,7 @@ func TestMultiplePolicyPacks(t *testing.T) {
 	_, _, err = e.GetCommandResultsIn(filepath.Join(e.CWD, "mandatory_policy_pack"), "npm", "install")
 	require.NoError(t, err)
 
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
-	e.RunCommandWithRetry("yarn", "install")
+	e.InstallDependencies()
 
 	stdout, _, err := e.GetCommandResults("pulumi", "up", "--skip-preview", "--yes",
 		"--policy-pack", "advisory_policy_pack",
@@ -1245,8 +1246,7 @@ func TestPolicyPluginExtraArguments(t *testing.T) {
 	stackName, err := resource.NewUniqueHex("policy-plugin-extra-args", 8, -1)
 	contract.AssertNoErrorf(err, "resource.NewUniqueHex should not fail with no maximum length is set")
 	e.RunCommand("pulumi", "stack", "init", stackName)
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
-	e.RunCommandWithRetry("yarn", "install")
+	e.InstallDependencies()
 	require.NoError(t, err)
 	// Create a venv for the policy package and install the current python SDK into it
 	tc, err := toolchain.ResolveToolchain(toolchain.PythonOptions{
@@ -1293,9 +1293,9 @@ func TestPolicyPackNew(t *testing.T) {
 	e := ptesting.NewEnvironment(t)
 	defer e.DeleteIfNotFailed()
 	require.False(t, e.PathExists("venv"))
-	stdout, _ := e.RunCommand("pulumi", "policy", "new", "aws-python", "--force")
+	stdout, _ := e.RunCommand(
+		"pulumi", "policy", "new", "aws-python", "--force", "--runtime-options", "toolchain=uv")
 	require.NotContains(t, stdout, "To install dependencies for the Policy Pack, run `pulumi install`")
-	require.Contains(t, stdout, "Finished creating virtual environment")
 	require.Contains(t, stdout, "Finished installing dependencies")
 	require.True(t, e.PathExists("venv"))
 }
@@ -1342,7 +1342,6 @@ func TestPolicyPackInstallDependencies(t *testing.T) {
 	e.ImportDirectory("policy/python_policy_pack")
 	require.False(t, e.PathExists("venv"))
 	stdout, _ := e.RunCommand("pulumi", "install")
-	require.Contains(t, stdout, "Finished creating virtual environment")
 	require.Contains(t, stdout, "Finished installing dependencies")
 	require.True(t, e.PathExists("venv"))
 }
@@ -1466,8 +1465,6 @@ func TestPulumiInstallInstallsPackagesWithExperimentalRegistry(t *testing.T) {
 description: A minimal TypeScript Pulumi program
 runtime:
   name: nodejs
-  options:
-    packagemanager: yarn
 packages:
   test-provider: github.com/pulumi/component-test-providers/test-provider@52a8a71555d964542b308da197755c64dbe63352
 `
@@ -1592,7 +1589,7 @@ func TestComponentProviderErrorInResourceRegistration(t *testing.T) {
 				require.NoError(t, err, "%s failed with: %s", cmd.String(), string(out))
 
 				// Install the provider's dependencies
-				installNodejsProviderDependencies(t, providerPath)
+				ptesting.InstallDependencies(t, providerPath)
 
 				// Add the provider to our project
 				cmd = exec.Command("pulumi", "package", "add", providerPath)
@@ -1644,7 +1641,9 @@ func TestAutomationAPIErrorInResource(t *testing.T) {
 	e.ImportDirectory(filepath.Join("automation", "error"))
 	e.RunCommand("pulumi", "login", "--cloud-url", e.LocalURL())
 
-	e.RunCommandWithRetry("yarn", "install")
+	// This is an Automation-API host program (package.json, no Pulumi.yaml), so it can't use
+	// e.InstallDependencies (which runs `pulumi install`). Install + link the SDK directly.
+	ptesting.InstallDependencies(t, e.CWD)
 
 	// The bug was causing a hang, ensure the test times out
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
@@ -1674,13 +1673,12 @@ func TestRunningViaCLIWrapper(t *testing.T) {
 
 	e.ImportDirectory("interrupt")
 	// Install the provider's dependencies
-	installPythonProviderDependencies(t, providerPath)
+	ptesting.InstallDependencies(t, providerPath)
 	e.CWD = programPath
 	e.RunCommand("pulumi", "login", "--cloud-url", e.LocalURL())
 	e.RunCommand("pulumi", "stack", "init", "dev")
 	e.RunCommand("pulumi", "stack", "select", "-s", "dev")
-	e.RunCommand("pulumi", "install")
-	e.RunCommandWithRetry("yarn", "link", "@pulumi/pulumi")
+	e.InstallDependencies()
 	e.RunCommand("pulumi", "package", "add", providerPath)
 	e.CWD = e.RootPath
 
@@ -1748,7 +1746,7 @@ func TestRunningViaCLIWrapper(t *testing.T) {
 		// This is the bug - process hung trying to control terminal
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			<-processFinished
 		}
 
 		require.Failf(t, "up hung", "pulumi up hung after %s - likely trying to set raw mode without foreground control."+
@@ -1785,7 +1783,8 @@ func TestConfigFlag(t *testing.T) {
 
 	e.RunCommand("pulumi", "stack", "init", "config-flag-test")
 	stdout, _ := e.RunCommand(
-		"pulumi", "up", "--skip-preview", "--yes", "--config", "config-flag:example=an-example")
+		"pulumi", "up", "--skip-preview", "--yes", "--config", "config-flag:example=an-example",
+	)
 	require.Contains(t, stdout, "an-example")
 
 	configPath := filepath.Join(e.CWD, "Pulumi.config-flag-test.yaml")
@@ -1812,6 +1811,71 @@ func TestConfigFlag(t *testing.T) {
 	configContent, err = os.ReadFile(configPath)
 	require.NoError(t, err)
 	require.Contains(t, string(configContent), "config-flag:example: an-example")
+}
+
+// TestRefreshDestroySkipConfigValidationByDefault verifies that refresh and destroy no longer
+// validate stack config against the project config schema unless the program is being run.
+// This allows stacks with missing or invalid config to be refreshed and destroyed, e.g. in
+// ephemeral PR environments where config may diverge between branches.
+func TestRefreshDestroySkipConfigValidationByDefault(t *testing.T) {
+	t.Parallel()
+	e := ptesting.NewEnvironment(t)
+	defer e.DeleteIfNotFailed()
+	e.ImportDirectory("config_flag")
+	e.RunCommand("pulumi", "login", "--cloud-url", e.LocalURL())
+	e.RunCommand("pulumi", "install")
+
+	e.RunCommand("pulumi", "stack", "init", "config-flag-test")
+	e.RunCommand("pulumi", "up", "--skip-preview", "--yes", "--config", "config-flag:example=an-example")
+
+	// Remove the stack config so the required `config-flag:example` key is missing.
+	e.RunCommand("rm", "Pulumi.config-flag-test.yaml")
+
+	// Without --run-program, refresh and destroy must not validate config and should succeed.
+	e.RunCommand("pulumi", "refresh", "--yes")
+	e.RunCommand("pulumi", "destroy", "--yes")
+
+	// With --run-program, config validation runs again and the missing key is reported.
+	e.RunCommandExpectError("pulumi", "refresh", "--run-program", "--yes")
+}
+
+// TestSkipConfigValidation verifies the --skip-config-validation flag (and its
+// PULUMI_SKIP_CONFIG_VALIDATION env var equivalent) on preview, up, refresh, and destroy.
+// It uses a project whose config schema declares a required key that the program never reads,
+// so config validation fails when the key is unset, but the program itself runs successfully
+// once validation is skipped.
+func TestSkipConfigValidation(t *testing.T) {
+	t.Parallel()
+	e := ptesting.NewEnvironment(t)
+	defer e.DeleteIfNotFailed()
+	e.ImportDirectory("config_skip_validation")
+	e.RunCommand("pulumi", "login", "--cloud-url", e.LocalURL())
+	e.RunCommand("pulumi", "install")
+
+	e.RunCommand("pulumi", "stack", "init", "skip-validation-test")
+
+	// The required `config-skip-validation:example` key is unset, so the default behavior
+	// is to fail config validation for preview and up.
+	_, stderr := e.RunCommandExpectError("pulumi", "preview")
+	require.Contains(t, stderr, "validating stack config")
+	_, stderr = e.RunCommandExpectError("pulumi", "up", "--skip-preview", "--yes")
+	require.Contains(t, stderr, "validating stack config")
+
+	// --skip-config-validation lets both proceed; the program does not read the key.
+	e.RunCommand("pulumi", "preview", "--skip-config-validation")
+	e.RunCommand("pulumi", "up", "--skip-preview", "--yes", "--skip-config-validation")
+
+	// --skip-config-validation also overrides --run-program, where validation would otherwise
+	// run for refresh and destroy. The program runs but does not read the missing key.
+	e.RunCommand("pulumi", "refresh", "--run-program", "--skip-config-validation", "--yes")
+
+	// The flag is also exposed automatically as an env var (PULUMI_OPTION_<FLAG>).
+	e.Env = append(e.Env, "PULUMI_OPTION_SKIP_CONFIG_VALIDATION=true")
+	e.RunCommand("pulumi", "up", "--skip-preview", "--yes")
+	e.Env = e.Env[:len(e.Env)-1]
+
+	// Tear the stack down, skipping validation so the missing key does not block destroy.
+	e.RunCommand("pulumi", "destroy", "--run-program", "--yes", "--skip-config-validation")
 }
 
 func TestValidatePulumiVersionRange(t *testing.T) {

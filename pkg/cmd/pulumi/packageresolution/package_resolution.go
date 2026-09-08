@@ -26,16 +26,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/url"
 	"path"
 	"strings"
 
 	"github.com/blang/semver"
 	"github.com/pulumi/pulumi/pkg/v3/pluginstorage"
+	"github.com/pulumi/pulumi/pkg/v3/registry"
+	"github.com/pulumi/pulumi/pkg/v3/resource/plugin"
 	"github.com/pulumi/pulumi/pkg/v3/util"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/registry"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/plugin"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/util/logging"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/util/gitutil"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
@@ -145,6 +147,14 @@ type (
 	}
 )
 
+// parameterizeArgs returns the arguments used to parameterize a package on install.
+func parameterizeArgs(spec workspace.PackageSpec) []string {
+	if len(spec.Parameters) > 0 {
+		return spec.Parameters
+	}
+	return spec.Extensions
+}
+
 func naivePackageDescriptor(
 	ctx context.Context, spec workspace.PackageSpec,
 ) (workspace.UnresolvedPackageDescriptor, error) {
@@ -161,7 +171,7 @@ func naivePackageDescriptor(
 		version, spec.PluginDownloadURL, spec.Checksums)
 	return workspace.UnresolvedPackageDescriptor{
 		PluginDescriptor:     pluginDesc,
-		ParameterizationArgs: spec.Parameters,
+		ParameterizationArgs: parameterizeArgs(spec),
 	}, err
 }
 
@@ -177,8 +187,9 @@ func naiveResolution(
 		}
 	}
 
-	// If there is no parameters in the spec, then we have fully resolved here.
-	if len(spec.Parameters) == 0 {
+	// With no parameterization args, there is nothing to parameterize, so the
+	// package resolves to its plugin descriptor alone.
+	if len(parameterizeArgs(spec)) == 0 {
 		return PackageResolution{
 			Spec: spec,
 			Pkg: workspace.PackageDescriptor{
@@ -203,10 +214,11 @@ func registryResolution(
 		Source:     path.Join(metadata.Source, metadata.Publisher, metadata.Name),
 		Version:    metadata.Version.String(),
 		Parameters: spec.Parameters,
+		Extensions: spec.Extensions,
 		Checksums:  spec.Checksums,
 	}
 
-	if len(spec.Parameters) > 0 && metadata.Parameterization != nil {
+	if len(parameterizeArgs(spec)) > 0 && metadata.Parameterization != nil {
 		return nil, fmt.Errorf(
 			"unable to resolve package: resolved plugin to %s, which is already parameterized",
 			spec.Source,
@@ -221,17 +233,17 @@ func registryResolution(
 		Checksums:         spec.Checksums,
 	}
 
-	if len(spec.Parameters) > 0 {
+	if len(parameterizeArgs(spec)) > 0 {
 		plugin := PluginResolution{
 			Spec: spec,
 			Pkg: workspace.UnresolvedPackageDescriptor{
 				PluginDescriptor:     pluginDescriptor,
-				ParameterizationArgs: spec.Parameters,
+				ParameterizationArgs: parameterizeArgs(spec),
 			},
 			InstalledInWorkspace: installed,
 		}
-		logging.V(3).Infof("Resolved package %q via the registry to plugin %#v (installedInWorkspace=%t)\n",
-			spec.Source, plugin, installed)
+		slog.Info("Resolved package via the registry to plugin",
+			"package", spec.Source, "plugin", plugin, "installed-in-workspace", installed)
 
 		return plugin, nil
 	}
@@ -255,9 +267,26 @@ func registryResolution(
 		Pkg:                  pkgDescriptor,
 		InstalledInWorkspace: installed,
 	}
-	logging.V(3).Infof("Resolved package %q via the registry to package %#v (installedInWorkspace=%t)\n",
-		spec.Source, pkg, installed)
+	slog.Info("Resolved package via the registry to package",
+		"package", spec.Source, "resolution", pkg, "installed-in-workspace", installed)
 	return pkg, nil
+}
+
+func IsPluginInstalled(
+	ctx context.Context,
+	plugin workspace.PluginDescriptor, ws pluginstorage.Context, options Options,
+) (bool, *semver.Version, error) {
+	if ws.HasPlugin(ctx, plugin) {
+		return true, plugin.Version, nil
+	}
+
+	if plugin.Version == nil && options.ResolveVersionWithLocalWorkspace {
+		has, version, err := ws.HasPluginGTE(ctx, plugin)
+		if err != nil || has {
+			return has, version, err
+		}
+	}
+	return false, nil, nil
 }
 
 func Resolve(
@@ -267,60 +296,47 @@ func Resolve(
 	spec workspace.PackageSpec,
 	options Options,
 ) (Resolution, error) {
-	logging.V(3).Infof("Resolving package from %#v\n", spec)
+	slog.InfoContext(ctx, "Resolving package", "spec", spec)
 	if plugin.IsLocalPluginPath(ctx, spec.Source) {
 		return PathResolution{
 			Path:                 spec.Source,
-			ParameterizationArgs: spec.Parameters,
+			ParameterizationArgs: parameterizeArgs(spec),
 			Spec:                 spec,
 		}, nil
 	}
 
 	naivePackageDescriptor, err := naivePackageDescriptor(ctx, spec)
 	if err != nil {
-		return nil, fmt.Errorf("unable to parse spec: %w", err)
+		return nil, fmt.Errorf("unable to parse spec: %w%s", err, vcsURLHint(spec.Source))
 	}
 
 	if options.AllowNonInvertableLocalWorkspaceResolution {
-		if ws.HasPlugin(ctx, naivePackageDescriptor.PluginDescriptor) {
-			return naiveResolution(spec, naivePackageDescriptor, true), nil
+		installed, atVersion, err := IsPluginInstalled(ctx, naivePackageDescriptor.PluginDescriptor, ws, options)
+		if err != nil {
+			return nil, err
 		}
-
-		if naivePackageDescriptor.Version == nil {
-			has, version, err := ws.HasPluginGTE(ctx, naivePackageDescriptor.PluginDescriptor)
-			if err != nil {
-				return nil, err
+		if installed {
+			if atVersion != nil {
+				spec.Version = atVersion.String()
+				naivePackageDescriptor.Version = atVersion
 			}
-			if has {
-				if version != nil {
-					naivePackageDescriptor.Version = version
-					spec.Version = version.String()
-				}
-				return naiveResolution(spec, naivePackageDescriptor, true), nil
-			}
+			return naiveResolution(spec, naivePackageDescriptor, true), nil
 		}
 	}
 
 	remoteResolution := func() (Resolution, error) {
-		logging.V(3).Infof("Resolved package %#v to an external source %#v\n",
-			spec, naivePackageDescriptor)
-		// If we have the exact version installed, then use that
-		if ws.HasPlugin(ctx, naivePackageDescriptor.PluginDescriptor) {
-			return naiveResolution(spec, naivePackageDescriptor, true), nil
+		slog.InfoContext(ctx, "Resolved package to an external source",
+			"spec", spec, "descriptor", naivePackageDescriptor)
+		installed, atVersion, err := IsPluginInstalled(ctx, naivePackageDescriptor.PluginDescriptor, ws, options)
+		if err != nil {
+			return nil, err
 		}
-		// If we don't have a version specified and we are referencing the local workspace
-		if naivePackageDescriptor.Version == nil && options.ResolveVersionWithLocalWorkspace {
-			has, version, err := ws.HasPluginGTE(ctx, naivePackageDescriptor.PluginDescriptor)
-			if err != nil {
-				return nil, err
+		if installed {
+			if atVersion != nil {
+				naivePackageDescriptor.Version = atVersion
+				spec.Version = atVersion.String()
 			}
-			if has {
-				if version != nil {
-					naivePackageDescriptor.Version = version
-					spec.Version = version.String()
-				}
-				return naiveResolution(spec, naivePackageDescriptor, true), nil
-			}
+			return naiveResolution(spec, naivePackageDescriptor, true), nil
 		}
 
 		// We still don't have a version, so let's look up the latest version.
@@ -341,6 +357,13 @@ func Resolve(
 	}
 
 	if workspace.IsExternalURL(spec.Source) || naivePackageDescriptor.IsGitPlugin() {
+		return remoteResolution()
+	}
+
+	// If this used to work (like "aws") or if the user has specified a
+	// pluginDownloadURL themselves, then pass it through.
+	if registry.IsPreRegistryPackage(spec.Source) || spec.PluginDownloadURL != "" ||
+		util.SetKnownPluginDownloadURL(&naivePackageDescriptor.PluginDescriptor) {
 		return remoteResolution()
 	}
 
@@ -404,22 +427,60 @@ func Resolve(
 		}
 	}
 
-	// If this used to work (like "aws") or if the user has specified a
-	// pluginDownloadURL themselves, then pass it through.
-	if registry.IsPreRegistryPackage(spec.Source) || spec.PluginDownloadURL != "" ||
-		util.SetKnownPluginDownloadURL(&naivePackageDescriptor.PluginDescriptor) {
-		return remoteResolution()
-	}
-
 	if registryQueryErr != nil {
-		logging.V(3).Infof("Failed to resolve package %#v\n", spec)
+		slog.InfoContext(ctx, "Failed to resolve package", "spec", spec)
 		return nil, registryQueryErr
 	}
 
-	logging.V(3).Infof("Failed to resolve package %#v\n", spec)
+	slog.InfoContext(ctx, "Failed to resolve package", "spec", spec)
 	return nil, &PackageNotFoundError{
 		Package:     spec.Source,
 		Version:     spec.Version,
 		OriginalErr: registryNotFoundErr,
+	}
+}
+
+// vcsURLHint returns a suffix suggesting a repo-boundary marker when source
+// looks like an ambiguous VCS URL, or "" otherwise. GitHub, GitLab, and
+// Bitbucket use a ".git" suffix on the repo name; Azure DevOps uses a
+// "_git/" segment before the repo name.
+func vcsURLHint(source string) string {
+	u, err := url.Parse(source)
+	if err != nil || u == nil {
+		return ""
+	}
+	p := strings.Trim(u.Path, "/")
+	if p == "" {
+		return ""
+	}
+	host := strings.TrimPrefix(u.Host, "www.")
+	switch host {
+	case gitutil.GitHubHostName, gitutil.GitLabHostName, gitutil.BitbucketHostName:
+		if strings.HasSuffix(p, ".git") || strings.Contains(p, ".git/") {
+			return ""
+		}
+		if strings.Count(p, "/") < 2 {
+			return ""
+		}
+		return fmt.Sprintf(
+			"\n\nhint: URL %q has more than two path segments without a .git marker, "+
+				"so the repo boundary is ambiguous. Add .git after the repo name "+
+				"(e.g. %q for a nested repo, or owner/repo.git/subdir for a subdirectory).",
+			source, source+".git",
+		)
+	case gitutil.AzureDevOpsHostName:
+		if strings.Contains(p, "/_git/") {
+			return ""
+		}
+		if strings.Count(p, "/") < 2 {
+			return ""
+		}
+		return fmt.Sprintf(
+			"\n\nhint: Azure DevOps URL %q is missing the \"_git\" segment. "+
+				"Use the form https://dev.azure.com/{organization}/{project}/_git/{repository}.",
+			source,
+		)
+	default:
+		return ""
 	}
 }

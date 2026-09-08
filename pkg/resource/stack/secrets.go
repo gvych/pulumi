@@ -22,12 +22,15 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"go.opentelemetry.io/otel"
+
 	"github.com/pulumi/pulumi/pkg/v3/secrets"
 	"github.com/pulumi/pulumi/pkg/v3/secrets/b64"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/env"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/config"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/util/cmdutil"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/contract"
 )
 
@@ -533,10 +536,9 @@ func BatchEncrypt[T any](
 	ctx context.Context,
 	sm secrets.Manager,
 	fn func(context.Context, config.Encrypter) (T, error),
-) (T, error) {
+) (result T, err error) {
 	enc := sm.Encrypter()
 
-	var err error
 	if batchingSecretsManager, ok := sm.(BatchingSecretsManager); ok {
 		var completeBatch CompleteCrypterBatch
 		enc, completeBatch = batchingSecretsManager.BeginBatchEncryption()
@@ -546,7 +548,7 @@ func BatchEncrypt[T any](
 	result, fnerr := fn(ctx, enc)
 	err = errors.Join(err, fnerr)
 
-	return result, nil
+	return result, err
 }
 
 // BatchDecrypt is a helper function that encapsulates the pattern of checking if a secrets manager
@@ -556,10 +558,13 @@ func BatchDecrypt[T any](
 	ctx context.Context,
 	sm secrets.Manager,
 	fn func(context.Context, config.Decrypter) (T, error),
-) (T, error) {
+) (result T, err error) {
+	tracer := otel.Tracer("pulumi-cli")
+	ctx, span := cmdutil.StartSpan(ctx, tracer, "stack.BatchDecrypt")
+	defer span.End()
+
 	var dec config.Decrypter
 
-	var err error
 	if sm != nil {
 		if batchingSecretsManager, ok := sm.(BatchingSecretsManager); ok {
 			var completeBatch CompleteCrypterBatch

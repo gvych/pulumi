@@ -21,8 +21,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	mobytime "github.com/moby/moby/api/types/time"
-
 	"github.com/pulumi/pulumi/pkg/v3/backend"
 	"github.com/pulumi/pulumi/pkg/v3/backend/display"
 	"github.com/pulumi/pulumi/pkg/v3/backend/secrets"
@@ -37,11 +35,11 @@ import (
 	"github.com/pulumi/pulumi/sdk/v3/go/common/diag/colors"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/slice"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/cmdutil"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
 func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 	var stackName string
+	var configFile string
 	var follow bool
 	var since string
 	var resource string
@@ -63,7 +61,7 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 			}
 
 			// Fetch the project.
-			proj, _, err := ws.ReadProject()
+			proj, _, err := ws.ReadProject("")
 			if err != nil {
 				return err
 			}
@@ -76,12 +74,13 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 				stackName,
 				cmdStack.LoadOnly,
 				opts,
+				configFile,
 			)
 			if err != nil {
 				return err
 			}
 
-			cfg, sm, err := config.GetStackConfiguration(ctx, cmdutil.Diag(), ssml, s, proj)
+			cfg, sm, err := config.GetStackConfiguration(ctx, cmdutil.Diag(), ssml, s, proj, configFile, nil)
 			if err != nil {
 				return fmt.Errorf("getting stack configuration: %w", err)
 			}
@@ -90,7 +89,7 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 			encrypter := sm.Encrypter()
 
 			stackName := s.Ref().Name().String()
-			configErr := workspace.ValidateStackConfigAndApplyProjectConfig(
+			configErr := pkgWorkspace.ValidateStackConfigAndApplyProjectConfig(
 				ctx,
 				stackName,
 				proj,
@@ -112,8 +111,10 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 				resourceFilter = &rf
 			}
 
+			out := cobraCmd.OutOrStdout()
 			if !jsonOut {
-				fmt.Printf(
+				fmt.Fprintf(
+					out,
 					opts.Color.Colorize(colors.BrightMagenta+"Collecting logs for stack %s since %s.\n\n"+colors.Reset),
 					s.Ref().String(),
 					cmd.FormatTime(*startTime),
@@ -136,7 +137,7 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 					return fmt.Errorf("failed to get logs: %w", err)
 				}
 
-				// When we are emitting a fixed number of log entries, and outputing JSON, wrap them in an array.
+				// When we are emitting a fixed number of log entries, and outputting JSON, wrap them in an array.
 				if !follow && jsonOut {
 					entries := slice.Prealloc[logEntryJSON](len(logs))
 
@@ -154,7 +155,7 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 						}
 					}
 
-					return ui.PrintJSON(entries)
+					return ui.FprintJSON(out, entries)
 				}
 
 				for _, logEntry := range logs {
@@ -162,14 +163,15 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 						eventTime := time.Unix(0, logEntry.Timestamp*1000000)
 
 						if !jsonOut {
-							fmt.Printf(
+							fmt.Fprintf(
+								out,
 								"%30.30s[%30.30s] %v\n",
 								cmd.FormatTime(eventTime),
 								logEntry.ID,
 								strings.TrimRight(logEntry.Message, "\n"),
 							)
 						} else {
-							err = ui.PrintJSON(logEntryJSON{
+							err = ui.FprintJSON(out, logEntryJSON{
 								ID:        logEntry.ID,
 								Timestamp: cmd.FormatTime(eventTime.UTC()),
 								Message:   logEntry.Message,
@@ -195,12 +197,15 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 	constrictor.AttachArguments(logsCmd, constrictor.NoArgs)
 
 	logsCmd.AddCommand(newDecryptCmd(ws))
+	logsCmd.AddCommand(newListCmd())
+	logsCmd.AddCommand(newRemoveCmd())
+	logsCmd.AddCommand(newShareCmd(ws, &stackName, createEncryptionSessionFromAPI))
 
 	logsCmd.PersistentFlags().StringVarP(
 		&stackName, "stack", "s", "",
 		"The name of the stack to operate on. Defaults to the current stack")
 	logsCmd.PersistentFlags().StringVar(
-		&cmdStack.ConfigFile, "config-file", "",
+		&configFile, "config-file", "",
 		"Use the configuration values in the specified file rather than detecting the file name")
 	logsCmd.PersistentFlags().BoolVarP(
 		&jsonOut, "json", "j", false, "Emit output as JSON")
@@ -219,11 +224,11 @@ func NewLogsCmd(ws pkgWorkspace.Context) *cobra.Command {
 }
 
 func parseSince(since string, reference time.Time) (*time.Time, error) {
-	startTimestamp, err := mobytime.GetTimestamp(since, reference)
+	startTimestamp, err := getTimestamp(since, reference)
 	if err != nil {
 		return nil, err
 	}
-	startTimeSec, startTimeNs, err := mobytime.ParseTimestamps(startTimestamp, 0)
+	startTimeSec, startTimeNs, err := parseTimestamps(startTimestamp, 0)
 	if err != nil {
 		return nil, err
 	}

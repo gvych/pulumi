@@ -15,18 +15,23 @@
 package neo
 
 import (
+	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textarea"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/glamour"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/reflow/wordwrap"
 
+	"github.com/pulumi/pulumi/pkg/v3/backend/httpstate/client"
 	"github.com/pulumi/pulumi/pkg/v3/display"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/diag/colors"
 )
 
 // ctrlCArmTimeout is how long the "press Ctrl+C again to exit" gate stays
@@ -34,6 +39,12 @@ import (
 // the second press still has to be deliberate but the gate doesn't silently
 // linger across long idle periods.
 const ctrlCArmTimeout = 1500 * time.Millisecond
+
+// minUsableTUIWidth is the floor below which a startup WindowSizeMsg is more
+// likely to be a transient terminal initialization artifact than a useful
+// interactive viewport. Rendering the input at those widths leaves only "Se"
+// from the placeholder in large terminals until the next resize.
+const minUsableTUIWidth = 40
 
 // ctrlCDisarmMsg is the deferred disarm signal scheduled when the user first
 // presses Ctrl+C. It carries the generation it was scheduled under; the
@@ -43,13 +54,44 @@ type ctrlCDisarmMsg struct {
 	gen int
 }
 
+// modeToggleDebounce is the trailing-edge window for Ctrl+A / Ctrl+R: each
+// press updates local state immediately but only schedules a PATCH against the
+// live task after the user stops pressing for this long. Rapid mashing
+// collapses to one PATCH carrying the final value, so the cloud and the
+// dispatcher both see the user's intent instead of a noisy burst of updates.
+const modeToggleDebounce = 500 * time.Millisecond
+
+// approvalDebounceTickMsg / permissionDebounceTickMsg fire `modeToggleDebounce`
+// after each Ctrl+A / Ctrl+R press. They carry the generation they were
+// scheduled under so a newer press (which advances the generation) cancels the
+// stale tick by gen-mismatch.
+type approvalDebounceTickMsg struct {
+	gen int
+}
+
+type permissionDebounceTickMsg struct {
+	gen int
+}
+
+// firstFlushReadyMsg defers the welcome banner / pre-seeded blocks to
+// tea.Println until after bubbletea v2's first renderer flush. Calling
+// Println inside the WindowSizeMsg handler runs while cellbuf is still
+// sized to the terminal, so insertAbove would scroll a screenful of blank
+// lines above the prompt. rendered is the whole flush pre-joined into one
+// string so it can be emitted as a single, atomic Println — Update returns
+// its cmds via tea.Batch, which runs them concurrently, so per-block
+// Printlns would race each other (and any event-driven print) for
+// scrollback order.
+type firstFlushReadyMsg struct {
+	rendered string
+}
+
 // blockKind identifies the type of rendered block in the output log.
 type blockKind int
 
 const (
 	blockBusy blockKind = iota
 	blockToolComplete
-	blockAssistantStreaming
 	blockAssistantFinal
 	blockError
 	blockWarning
@@ -58,7 +100,11 @@ const (
 	blockApprovalPlan
 	blockApprovalGeneral
 	blockApprovalChoice
+	blockApprovalAuto
+	blockQuestion
+	blockAnswerSubmitted
 	blockPulumiOp
+	blockTodoList
 )
 
 type block struct {
@@ -73,12 +119,21 @@ type block struct {
 	// label and shimmer apply to blockBusy only.
 	label   string
 	shimmer shimmerKind
-	// approved applies to blockApprovalChoice only.
+	// approved applies to blockApprovalChoice and blockApprovalAuto. For
+	// blockApprovalAuto it carries the "ok" field from the cloud's
+	// user_confirmation (true=auto-approved, false=auto-denied).
 	approved bool
+	// autoIsQuestion applies to blockApprovalAuto only — true if the underlying
+	// request was an ask-user call (so the renderer says "Auto-answered" rather
+	// than "Auto-approved").
+	autoIsQuestion bool
 	// pulumi carries per-block state for blockPulumiOp. It is mutated in place
 	// as UIPulumiResource / UIPulumiDiag / UIPulumiEnd events arrive, then
 	// re-rendered by renderBlock on every update.
 	pulumi *pulumiBlockState
+	// todos is populated for blockTodoList and folded into blockApprovalPlan
+	// as a Tasks: subsection.
+	todos []UITodoItem
 }
 
 // pulumiBlockState accumulates the live state of a blockPulumiOp. Resources are
@@ -136,10 +191,31 @@ type ModelConfig struct {
 	// which is sent to the backend via CreateNeoTask rather than outCh and
 	// would otherwise only appear once the SSE stream echoes it back.
 	InitialPrompt string
+	// InitialApprovalMode and InitialPermissionMode seed the TUI's view of the
+	// task's approval / permission policy. These come from the --approval-mode /
+	// --permission-mode flags (or their defaults) and are sent on the first
+	// user_message; subsequent toggles via Ctrl+A / Ctrl+R PATCH the live task.
+	InitialApprovalMode   client.NeoApprovalMode
+	InitialPermissionMode client.NeoPermissionMode
 	// MessageSent seeds the post-first-message gate. Set it to true in tests
 	// that want to exercise the Shift+Tab post-send warning path without
 	// having to simulate a full Enter-driven send first.
 	MessageSent bool
+	// TaskCreated seeds the post-task-creation gate. Set it to true in tests
+	// that want to exercise the post-task Ctrl+A / Ctrl+R path without driving
+	// a UISessionURL through the event channel.
+	TaskCreated bool
+	// History seeds the transcript for a resumed session. These events are
+	// applied before the first render so long histories do not flow through the
+	// bounded live EventCh.
+	History []UIEvent
+	// InitialWidth seeds the first render before Bubble Tea sends WindowSizeMsg.
+	// It is also used as a guard against bogus tiny startup resize events.
+	InitialWidth int
+	// HasDarkBackground selects light- or dark-friendly style variants for the
+	// whole TUI, including the textarea. runNeo detects it synchronously before
+	// the program starts and defaults it to dark for terminals it can't probe.
+	HasDarkBackground bool
 }
 
 // Model is the top-level bubbletea model for the Neo TUI.
@@ -152,10 +228,16 @@ type ModelConfig struct {
 // an in-flight pulumi op that hasn't received UIPulumiEnd yet.
 type Model struct {
 	welcome   welcomeModel
-	textInput textinput.Model
-	blocks    []block
-	eventCh   <-chan UIEvent
-	outCh     chan<- outboundEvent
+	textInput textarea.Model
+	// approvalPromptText, when non-empty, is rendered as a header line above
+	// the textarea. Used in pending-approval and ask-user-question states
+	// where the chrome that used to live in textinput.Prompt has nowhere to
+	// go in a multi-line textarea (textarea's Prompt is per-line, not a
+	// global prefix). Cleared by clearPendingPrompt.
+	approvalPromptText string
+	blocks             []block
+	eventCh            <-chan UIEvent
+	outCh              chan<- outboundEvent
 	// sizeReceived flips on the first WindowSizeMsg. The first resize is also
 	// the moment we know the terminal width, so it's when we emit the welcome
 	// banner and any pre-seeded committed blocks (e.g. an InitialPrompt user
@@ -171,6 +253,9 @@ type Model struct {
 	mdRenderer *glamour.TermRenderer
 	width      int
 	height     int
+	// hasDarkBackground selects light- or dark-friendly style variants;
+	// seeded from ModelConfig.HasDarkBackground.
+	hasDarkBackground bool
 	// frame advances on each spinner.TickMsg while busy and drives the
 	// shimmer animation on the busy block's label.
 	frame             int
@@ -188,14 +273,44 @@ type Model struct {
 	// true, Shift+Tab stops toggling and planMode is effectively frozen
 	// (further changes happen only via plan-approval auto-clear below).
 	planMode bool
+	// approvalMode is the current approval policy, cycled via Ctrl+A. Pre-first-
+	// message it's purely local — the value is snapshotted into CreateNeoTask on
+	// the first user_message. Post-send toggles dispatch an outboundEvent.update
+	// that the runNeo dispatcher routes through UpdateNeoTask, so cloud
+	// ApprovalHandler picks up the change without restarting the session.
+	approvalMode client.NeoApprovalMode
+	// permissionMode is the current capability scope, toggled via Ctrl+R. Same
+	// pre/post-send semantics as approvalMode.
+	permissionMode client.NeoPermissionMode
+	// approvalDebounceGen / permissionDebounceGen increment on every post-send
+	// Ctrl+A / Ctrl+R press. Each press schedules a tea.Tick carrying the
+	// current generation; the tick handler dispatches the PATCH only if the
+	// gen still matches, so rapid presses collapse to a single update with the
+	// final mode value.
+	approvalDebounceGen   int
+	permissionDebounceGen int
 	// messageSent flips to true when the TUI successfully dispatches its
 	// first user_message on outCh. From that point on, Shift+Tab emits the
 	// "plan mode is task-level" warning instead of toggling.
 	messageSent bool
+	// taskCreated flips to true when UISessionURL arrives — the dispatcher
+	// emits that immediately after CreateNeoTask returns OK, so it's the
+	// natural signal that the task is now addressable for PATCH. The window
+	// between messageSent and taskCreated is the race the Ctrl+A / Ctrl+R
+	// handlers gate on: in that window the dispatcher would silently drop a
+	// UpdateNeoTaskOptions event (no taskID yet), leaving the local mode out
+	// of sync with the cloud. Swallow the keypress instead so the status bar
+	// can't lie about what the cloud is enforcing.
+	taskCreated bool
 	// pendingApprovalType is the raw wire approval_type for the currently
 	// pending approval (empty when none). The Enter handler checks for
 	// approvalTypePlanExit so it can auto-clear planMode on approval.
 	pendingApprovalType string
+	// pendingIsQuestion is true when the pending request is an ask-user
+	// question (see isAskUserToolName) rather than an approval. Tells the
+	// Enter handler to take the typed text as a free-form answer instead of
+	// running the y/yes-or-deny parsing.
+	pendingIsQuestion bool
 	// cancelling is true from the moment the user presses ESC (the TUI posts an
 	// AgentUserEventCancel upstream) until the next final event arrives. While
 	// it is true the busy label is overridden to "Cancelling..." so the user
@@ -212,6 +327,29 @@ type Model struct {
 	// scheduled for an earlier arm carry the older gen, so a fresh arm racing
 	// with a stale tick is not silently disarmed.
 	ctrlCArmGen int
+	// hasEmittedScrollback flips on the first call to printlnBlock. Subsequent
+	// emissions prepend a blank line so each committed block has visual
+	// breathing room from whatever came before.
+	hasEmittedScrollback bool
+	// pendingTodos buffers the latest UITodoList while planMode is true so
+	// the list lands inside the same block as the Proposed plan, not above it.
+	pendingTodos  []UITodoItem
+	toolHistory   []toolCallRecord
+	overlayActive bool
+	overlay       overlayModel
+	// history holds the prompts the user has submitted this session, oldest
+	// first, recalled with the up/down arrows. There is intentionally no
+	// footer hint for it — the affordance mirrors shell history and is
+	// meant to be discovered by muscle memory.
+	history []string
+	// historyIdx is the cursor into history during up/down navigation. It
+	// equals len(history) when not navigating, i.e. the user is editing the
+	// live draft; stepping back with Up walks it down toward the oldest entry.
+	historyIdx int
+	// historyDraft stashes the in-progress draft when history navigation
+	// begins, so pressing Down past the newest entry restores what the user
+	// had typed rather than leaving a recalled prompt behind.
+	historyDraft string
 }
 
 var (
@@ -222,12 +360,20 @@ var (
 	cancelledStyle = lipgloss.NewStyle().Faint(true)
 	toolOKMarker   = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("⏺")
 	toolErrMarker  = lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Render("⏺")
-	finalMarker    = lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Render("⏺")
-	userMsgBubble  = lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Background(lipgloss.Color("8"))
 	// planAccentStyle is a distinct cyan+bold used for both the footer banner
 	// and the "Proposed plan" block header so they read as the same visual cue.
 	planAccentStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("6")).Bold(true)
+	// Styles for in-progress and completed todo items. Pending items render
+	// in the default style — no entry here.
+	todoActiveStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("6")).Bold(true)
+	todoCompletedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Faint(true)
+	todoListHeader     = lipgloss.NewStyle().Bold(true).Render("⏺ TODO")
 )
+
+func placeholderStyle(hasDarkBackground bool) lipgloss.Style {
+	return lipgloss.NewStyle().Foreground(
+		lipgloss.LightDark(hasDarkBackground)(lipgloss.Color("240"), lipgloss.Color("245")))
+}
 
 // renderLeftBracket decorates content with a left-only bracket border: a
 // "╭─" tick above the first content line, a "│ " prefix on every content
@@ -255,6 +401,103 @@ func renderLeftBracket(borderStyle lipgloss.Style, content string) string {
 	return strings.Join(out, "\n")
 }
 
+// nextApprovalMode returns the next value in the manual → balanced → auto →
+// manual cycle. Empty input is treated as manual so cycling from the zero value
+// lands on a real first state.
+func nextApprovalMode(m client.NeoApprovalMode) client.NeoApprovalMode {
+	switch m {
+	case client.NeoApprovalModeManual:
+		return client.NeoApprovalModeBalanced
+	case client.NeoApprovalModeBalanced:
+		return client.NeoApprovalModeAuto
+	case client.NeoApprovalModeAuto:
+		return client.NeoApprovalModeManual
+	}
+	return client.NeoApprovalModeManual
+}
+
+// nextPermissionMode flips between default and read-only. Anything else
+// (including empty) collapses back to default.
+func nextPermissionMode(m client.NeoPermissionMode) client.NeoPermissionMode {
+	if m == client.NeoPermissionModeReadOnly {
+		return client.NeoPermissionModeDefault
+	}
+	return client.NeoPermissionModeReadOnly
+}
+
+// recallInput replaces the textarea contents with a recalled prompt and parks
+// the cursor at the end, ready to edit or resend.
+func (m *Model) recallInput(s string) {
+	m.textInput.SetValue(s)
+	m.textInput.MoveToEnd()
+}
+
+func addKeyAliases(binding *key.Binding, aliases ...string) {
+	binding.SetKeys(append(binding.Keys(), aliases...)...)
+}
+
+func (m Model) draftEditingKey(msg tea.KeyPressMsg) bool {
+	if m.textInput.Value() == "" {
+		return false
+	}
+
+	km := m.textInput.KeyMap
+	return key.Matches(msg,
+		km.CharacterBackward,
+		km.CharacterForward,
+		km.DeleteAfterCursor,
+		km.DeleteBeforeCursor,
+		km.DeleteCharacterBackward,
+		km.DeleteCharacterForward,
+		km.DeleteWordBackward,
+		km.DeleteWordForward,
+		km.LineEnd,
+		km.LineStart,
+		km.InputBegin,
+		km.InputEnd,
+		km.WordBackward,
+		km.WordForward,
+		km.CapitalizeWordForward,
+		km.LowercaseWordForward,
+		km.UppercaseWordForward,
+		km.TransposeCharacterBackward,
+	)
+}
+
+// historyPrev steps to an older prompt. It returns true when it handled the
+// key (so the caller swallows it). The first step out of the live draft
+// stashes that draft in historyDraft so a later Down can restore it.
+func (m *Model) historyPrev() bool {
+	if len(m.history) == 0 {
+		return false
+	}
+	if m.historyIdx == 0 {
+		return true // already at the oldest entry; pin here
+	}
+	if m.historyIdx == len(m.history) {
+		m.historyDraft = m.textInput.Value()
+	}
+	m.historyIdx--
+	m.recallInput(m.history[m.historyIdx])
+	return true
+}
+
+// historyNext steps toward newer prompts; past the newest it restores the
+// saved draft. It returns false when not currently navigating so Down falls
+// through to the textarea's own cursor movement.
+func (m *Model) historyNext() bool {
+	if m.historyIdx >= len(m.history) {
+		return false
+	}
+	m.historyIdx++
+	if m.historyIdx == len(m.history) {
+		m.recallInput(m.historyDraft)
+	} else {
+		m.recallInput(m.history[m.historyIdx])
+	}
+	return true
+}
+
 // renderIndented word-wraps content (ANSI-safe) to termWidth minus the
 // 2-space transcript gutter, or returns un-wrapped if the width is too
 // small to wrap into. URLs in the post-wrap output are wrapped in OSC 8
@@ -270,12 +513,56 @@ func renderIndented(style lipgloss.Style, termWidth int, content string) string 
 
 // NewModel creates a new TUI Model.
 func NewModel(cfg ModelConfig) Model {
-	ti := textinput.New()
-	ti.Prompt = "❯ "
-	ti.PromptStyle = promptStyle
+	initialWidth := cfg.InitialWidth
+	if initialWidth <= 0 {
+		initialWidth = 80
+	}
+	initialHeight := 24
+
+	ti := textarea.New()
 	ti.Placeholder = "Send a message..."
-	ti.Focus()
 	ti.CharLimit = 4096
+	ti.ShowLineNumbers = false
+	// DynamicHeight starts the input at one visible line and grows it as the
+	// user adds newlines, capped at MaxHeight so a long paste scrolls inside
+	// the textarea rather than pushing scrollback off-screen.
+	ti.DynamicHeight = true
+	ti.MinHeight = 1
+	// MaxHeight=0 disables both the visual cap and atContentLimit, so the
+	// textarea grows with content. CharLimit is the real upper bound.
+	ti.MaxHeight = 0
+	// textarea defaults to height 6 and only recalculates inside SetWidth.
+	// Force the first frame to 1 line so there's no gap above the welcome
+	// banner before the WindowSizeMsg handler fires.
+	ti.SetHeight(1)
+	// First line carries the prompt chevron; subsequent lines indent to keep
+	// continuation lines visually aligned under the chevron.
+	ti.SetPromptFunc(2, func(info textarea.PromptInfo) string {
+		if info.LineNumber == 0 {
+			return "❯ "
+		}
+		return "  "
+	})
+	// textarea.New defaults to dark styles; reselect for the detected background
+	// so the input box (cursor line, text) reads on a light terminal too.
+	styles := textarea.DefaultStyles(cfg.HasDarkBackground)
+	styles.Focused.Prompt = promptStyle
+	styles.Blurred.Prompt = promptStyle
+	placeholder := placeholderStyle(cfg.HasDarkBackground)
+	styles.Focused.Placeholder = placeholder
+	styles.Blurred.Placeholder = placeholder
+	ti.SetStyles(styles)
+	// Keep Enter as submit. Shift+Enter / Alt+Enter need kitty keyboard
+	// protocol; Ctrl+J (== LF) is the portable fallback. Trailing backslash
+	// + Enter inserts a newline via the bare-Enter branch of Update.
+	ti.KeyMap.InsertNewline = key.NewBinding(
+		key.WithKeys("shift+enter", "alt+enter", "ctrl+j"),
+		key.WithHelp("shift+enter / alt+enter / ctrl+j", "newline"),
+	)
+	addKeyAliases(&ti.KeyMap.WordForward, "meta+f")
+	addKeyAliases(&ti.KeyMap.WordBackward, "meta+b")
+	addKeyAliases(&ti.KeyMap.DeleteWordBackward, "meta+backspace", "super+backspace")
+	ti.Focus()
 
 	sp := spinner.New(
 		spinner.WithSpinner(spinner.MiniDot),
@@ -288,24 +575,36 @@ func NewModel(cfg ModelConfig) Model {
 			workDir:   cfg.WorkDir,
 			username:  cfg.Username,
 			version:   cfg.Version,
-			termWidth: 80,
+			termWidth: initialWidth,
 			greeting:  pickGreeting(cfg.Username),
 		},
-		textInput:   ti,
-		eventCh:     cfg.EventCh,
-		outCh:       cfg.OutCh,
-		busy:        cfg.Busy,
-		spinner:     sp,
-		width:       80,
-		height:      24,
-		messageSent: cfg.MessageSent,
+		textInput:         ti,
+		eventCh:           cfg.EventCh,
+		outCh:             cfg.OutCh,
+		busy:              cfg.Busy,
+		spinner:           sp,
+		width:             initialWidth,
+		height:            initialHeight,
+		hasDarkBackground: cfg.HasDarkBackground,
+		messageSent:       cfg.MessageSent,
+		taskCreated:       cfg.TaskCreated,
+		approvalMode:      cfg.InitialApprovalMode,
+		permissionMode:    cfg.InitialPermissionMode,
+		overlay:           newOverlayModel(initialWidth, initialHeight),
 	}
+	m.textInput.SetWidth(max(m.liveWidth(), 3))
 	if cfg.InitialPrompt != "" {
 		// Render the initial-prompt block now so tests can find it via
 		// findBlockKind. The actual scrollback emission happens on the first
-		// WindowSizeMsg, when we have the real terminal width.
-		m.appendUserMessageBlock(cfg.InitialPrompt)
+		// WindowSizeMsg, when we have the real terminal width. Seed the block
+		// directly rather than via commitBlock: its printlnBlock side effect
+		// would flip hasEmittedScrollback before anything is actually printed,
+		// giving the welcome banner a stray leading blank line.
+		m.stageBlock(block{kind: blockUserMessage, raw: cfg.InitialPrompt})
 		m.pendingUserEchoes = append(m.pendingUserEchoes, cfg.InitialPrompt)
+	}
+	for _, event := range cfg.History {
+		m.applyHistoryEvent(event)
 	}
 	if cfg.Busy {
 		m.blocks = append(m.blocks, block{
@@ -319,7 +618,7 @@ func NewModel(cfg ModelConfig) Model {
 
 // Init returns the initial command that starts listening for events.
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{waitForEvent(m.eventCh), textinput.Blink}
+	cmds := []tea.Cmd{waitForEvent(m.eventCh), textarea.Blink}
 	if m.busy {
 		cmds = append(cmds, m.spinner.Tick)
 	}
@@ -333,21 +632,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		firstSize := !m.sizeReceived
 		m.sizeReceived = true
-		m.width = msg.Width
-		m.height = msg.Height
+		width := msg.Width
+		if firstSize && width < minUsableTUIWidth && m.width >= minUsableTUIWidth {
+			width = m.width
+		}
+		height := msg.Height
+		if height <= 0 {
+			height = m.height
+		}
+		m.width = width
+		m.height = height
 		safeWidth := m.liveWidth()
 		m.welcome.termWidth = safeWidth
-		m.textInput.Width = max(safeWidth-lipgloss.Width(m.textInput.Prompt)-1, 1)
-
-		// Glamour's wrap width is baked in at construction, so rebuild on resize.
-		// Wrap at liveWidth-4 so glamour-rendered output (assistant finals, plan
-		// markdown) stays inside the safe live-frame width.
-		if r, err := glamour.NewTermRenderer(
-			glamour.WithStylePath("dark"),
-			glamour.WithWordWrap(safeWidth-4),
-		); err == nil {
-			m.mdRenderer = r
+		// SetWidth accounts for the prompt width registered via SetPromptFunc.
+		m.textInput.SetWidth(max(safeWidth, 3))
+		m.overlay.SetSize(m.width, m.height)
+		if m.overlayActive {
+			m.overlay.Refresh(m.toolHistory)
 		}
+
+		m.rebuildMarkdownRenderer()
 		// Re-render every block at the new width. Live blocks (busy / streaming /
 		// open pulumi op) get reflected in View() on the next draw; committed
 		// blocks already in scrollback don't reflow — only the initial-prompt
@@ -357,13 +661,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.renderBlock(&m.blocks[i])
 		}
 		if firstSize {
-			cmds = append(cmds, tea.Println(m.welcome.View()))
-			for _, b := range m.blocks {
-				if isCommittedKind(b) && b.rendered != "" {
-					cmds = append(cmds, tea.Println(b.rendered))
-				}
-			}
+			rendered := m.committedScrollback()
+			// 50ms covers ~3 ticks at bubbletea's 60Hz default — see
+			// firstFlushReadyMsg for why we defer at all.
+			cmds = append(cmds, tea.Tick(50*time.Millisecond, func(time.Time) tea.Msg {
+				return firstFlushReadyMsg{rendered: rendered}
+			}))
 		}
+
+	case firstFlushReadyMsg:
+		cmds = append(cmds, m.printlnBlock(msg.rendered))
+
+	case tea.ResumeMsg:
+		// Resuming from a Ctrl+Z suspend (via `fg`): bubbletea repaints only the
+		// live frame, but the committed transcript was emitted to scrollback via
+		// tea.Println and isn't redrawn. Clear the viewport and re-emit the
+		// committed transcript so the session reads continuously after `fg`.
+		// Reset hasEmittedScrollback so the re-emit skips its leading blank
+		// line, matching the initial flush. Sequence keeps the clear ahead of
+		// the print.
+		m.hasEmittedScrollback = false
+		return m, tea.Sequence(tea.ClearScreen, m.printlnBlock(m.committedScrollback()))
 
 	case ctrlCDisarmMsg:
 		// Stale tick: the user already pressed another key (gen still
@@ -374,11 +692,76 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case tea.KeyMsg:
-		// Ctrl+D mirrors Ctrl+C: same arm/quit gate, same cancel-when-busy
-		// semantics. Two bindings is friendlier than picking one and forcing
-		// users to discover it.
-		if msg.Type == tea.KeyCtrlC || msg.Type == tea.KeyCtrlD {
+	case approvalDebounceTickMsg:
+		// Trailing-edge debounce: dispatch the PATCH only if the user hasn't
+		// pressed Ctrl+A again since this tick was scheduled. A newer press
+		// advances approvalDebounceGen, so a stale tick is silently dropped
+		// here. taskCreated is guaranteed by the Ctrl+A handler that
+		// scheduled this tick.
+		if msg.gen == m.approvalDebounceGen {
+			next := m.approvalMode
+			if !m.sendOut(outboundEvent{
+				update: &client.UpdateNeoTaskOptions{ApprovalMode: &next},
+			}) {
+				// Outbound channel full — re-arm the debounce so the update
+				// retries rather than silently leaving the server on the old
+				// mode. The retried tick re-reads approvalMode, so latest
+				// value still wins.
+				return m, m.scheduleApprovalDebounce()
+			}
+		}
+		return m, nil
+
+	case permissionDebounceTickMsg:
+		if msg.gen == m.permissionDebounceGen {
+			next := m.permissionMode
+			if !m.sendOut(outboundEvent{
+				update: &client.UpdateNeoTaskOptions{PermissionMode: &next},
+			}) {
+				return m, m.schedulePermissionDebounce()
+			}
+		}
+		return m, nil
+
+	case tea.KeyPressMsg:
+		keyStr := msg.String()
+		// While the overlay is open, ctrl+o / esc / ctrl+c / ctrl+d all close
+		// it; scroll keys go to the viewport; everything else is swallowed so
+		// it can't leak into the hidden input bar. Closing on ctrl+c/d means a
+		// reflexive "abort" tap dismisses the overlay rather than killing the
+		// session — the user can press ctrl+c again from the inline view to
+		// quit. Alt-screen toggling happens in View() via tea.View.AltScreen.
+		if m.overlayActive {
+			switch keyStr {
+			case "ctrl+o", "esc", "ctrl+c", "ctrl+d":
+				m.overlayActive = false
+				return m, nil
+			case "up", "down", "pgup", "pgdown", "home", "end":
+				return m, m.overlay.Update(msg)
+			default:
+				return m, nil
+			}
+		}
+		// Ctrl+C clears an in-progress draft first, matching the normal line
+		// editing behavior users expect from agent CLIs. With an empty draft,
+		// it falls through to the quit/cancel gate below.
+		if keyStr == "ctrl+c" && m.textInput.Value() != "" {
+			m.textInput.Reset()
+			return m, nil
+		}
+
+		// When the user is editing a draft, let textarea keep ownership of its
+		// line-editing keymap before app-level shortcuts see the same key.
+		if m.draftEditingKey(msg) {
+			var tiCmd tea.Cmd
+			m.textInput, tiCmd = m.textInput.Update(msg)
+			return m, tiCmd
+		}
+
+		// Ctrl+D mirrors Ctrl+C when the draft is empty: same arm/quit gate,
+		// same cancel-when-busy semantics. Two bindings is friendlier than
+		// picking one and forcing users to discover it.
+		if keyStr == "ctrl+c" || keyStr == "ctrl+d" {
 			if m.ctrlCArmed {
 				return m, tea.Quit
 			}
@@ -389,10 +772,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// users who reach for Ctrl+C don't need to learn ESC to abort.
 			// Same guards as the ESC handler below.
 			if m.busy && !m.pendingApproval && !m.cancelling {
-				m.sendOut(outboundEvent{event: apitype.AgentUserEventCancel{Type: userEventUserCancel}})
-				m.cancelling = true
-				cancelCmd := m.showBusy("Cancelling...", shimmerVerb)
-				return m, tea.Batch(cancelCmd, disarmCmd)
+				return m, tea.Batch(m.tryStartCancel(), disarmCmd)
 			}
 			return m, disarmCmd
 		}
@@ -402,12 +782,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// will fire later but no-op because ctrlCArmed is already false.
 		m.ctrlCArmed = false
 
+		// Ctrl+Z suspends via standard Unix job control (SIGTSTP); resume with
+		// `fg`. Bubbletea restores the terminal around the stop, so raw mode is
+		// fine. Not gated on busy — suspending mid-turn is the point, since
+		// cancellation isn't instant.
+		if keyStr == "ctrl+z" {
+			return m, tea.Suspend
+		}
+
+		// Ctrl+O opens the overlay. Sits above the busy/approval gates so
+		// users can peek mid-turn. Closing is handled by the overlayActive
+		// branch above. Alt-screen toggling happens in View() via the
+		// tea.View.AltScreen field.
+		if keyStr == "ctrl+o" {
+			m.overlayActive = true
+			m.overlay.SetSize(m.width, m.height)
+			m.overlay.Refresh(m.toolHistory)
+			return m, nil
+		}
+
 		// Shift+Tab toggles plan mode. The toggle must run before the approval
 		// and busy guards so users can flip the indicator at any point in the
 		// pre-task window, even while the startup spinner is up. It also has to
-		// intercept the key before textinput.Update sees it, since textinput
+		// intercept the key before textarea.Update sees it, since textarea
 		// otherwise treats Shift+Tab as a keypress with no visible effect.
-		if msg.Type == tea.KeyShiftTab {
+		if keyStr == "shift+tab" {
 			if m.messageSent {
 				// Plan mode is task-level on the wire and gets snapshotted at
 				// the moment the first message is sent. A post-send toggle
@@ -419,17 +818,57 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		// ESC asks the agent to abort the current turn. Posts user_cancel
-		// upstream and flips the local cancelling flag so the spinner label
-		// switches to "Cancelling..." until the backend acknowledges via
-		// cancelled / error / a new final assistant_message. Ignored when the
-		// TUI isn't busy or is already waiting on an approval (where the
-		// agent is paused for us anyway).
-		if msg.Type == tea.KeyEsc {
+		// Ctrl+A cycles the approval mode (manual → balanced → auto → manual).
+		// Pre-message the value just updates the local snapshot; post-message
+		// each press updates local state immediately but the PATCH against the
+		// live task is debounced via approvalDebounceTickMsg so rapid mashing
+		// collapses to one UpdateNeoTask carrying the final value (the cloud
+		// would otherwise see a noisy burst).
+		//
+		// The window between messageSent and taskCreated is a separate race:
+		// the dispatcher has no taskID to PATCH against yet and would silently
+		// drop the update. Swallow the keypress in that window so the status
+		// bar can't get out of sync with the cloud — the user can press again
+		// once the task URL arrives.
+		if keyStr == "ctrl+a" {
+			if m.messageSent && !m.taskCreated {
+				return m, nil
+			}
+			m.approvalMode = nextApprovalMode(m.approvalMode)
+			if m.messageSent {
+				return m, m.scheduleApprovalDebounce()
+			}
+			return m, nil
+		}
+
+		// Ctrl+R toggles the permission mode (default ↔ read-only). Same
+		// pre/post-send semantics — and the same create-task race window and
+		// debounce mechanics — as the approval-mode cycle above.
+		if keyStr == "ctrl+r" {
+			if m.messageSent && !m.taskCreated {
+				return m, nil
+			}
+			m.permissionMode = nextPermissionMode(m.permissionMode)
+			if m.messageSent {
+				return m, m.schedulePermissionDebounce()
+			}
+			return m, nil
+		}
+
+		// ESC clears a non-empty textarea; with an empty box it asks the
+		// agent to abort. The cancelling flag overrides the spinner label
+		// until the backend acknowledges via cancelled / error / a new
+		// final assistant_message — or until UICancelFailed reports the
+		// dispatcher gave up delivering the cancel, which re-enables ESC.
+		// Skipped during a pending approval — the agent is already paused
+		// for us there.
+		if keyStr == "esc" {
+			if m.textInput.Value() != "" {
+				m.textInput.Reset()
+				return m, nil
+			}
 			if m.busy && !m.pendingApproval && !m.cancelling {
-				m.sendOut(outboundEvent{event: apitype.AgentUserEventCancel{Type: userEventUserCancel}})
-				m.cancelling = true
-				return m, m.showBusy("Cancelling...", shimmerVerb)
+				return m, m.tryStartCancel()
 			}
 			return m, nil
 		}
@@ -437,15 +876,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Handled before the busy check because the agent is intentionally
 		// paused here waiting for the user.
 		if m.pendingApproval {
-			if msg.Type == tea.KeyEnter {
+			if keyStr == "enter" {
 				text := strings.TrimSpace(m.textInput.Value())
-				approved := strings.EqualFold(text, "y") || strings.EqualFold(text, "yes")
-				var denialMsg string
+				if m.pendingIsQuestion {
+					if text == "" {
+						return m, nil
+					}
+					// Drop-on-full send: bail before any state mutation so the
+					// prompt stays pending, the draft survives, and Enter
+					// retries — otherwise the TUI would show the answer as
+					// submitted while the agent waits forever for it.
+					if !m.sendOut(outboundEvent{
+						event: apitype.AgentUserEventUserConfirmation{
+							Type:       userEventUserConfirmation,
+							ApprovalID: m.pendingApprovalID,
+							Approved:   false,
+							Message:    text,
+						},
+						planMode: m.planMode,
+					}) {
+						return m, m.appendWarningBlock("Answer not sent — press Enter to try again.")
+					}
+					m.clearPendingPrompt()
+					answerCmd := m.commitBlock(block{kind: blockAnswerSubmitted, raw: text})
+					return m, tea.Batch(answerCmd, m.showBusy(thinkingLabel, shimmerVerb))
+				}
+				approved := isAffirmative(text)
+				denialMsg := ""
 				if !approved {
 					denialMsg = text
 				}
 				wasPlanApproval := m.pendingApprovalType == approvalTypePlanExit
-				m.sendOut(outboundEvent{
+				// See the question path above — a dropped confirmation must
+				// keep the approval pending rather than pretend it was sent.
+				if !m.sendOut(outboundEvent{
 					event: apitype.AgentUserEventUserConfirmation{
 						Type:       userEventUserConfirmation,
 						ApprovalID: m.pendingApprovalID,
@@ -453,10 +917,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						Message:    denialMsg,
 					},
 					planMode: m.planMode,
-				})
-				m.pendingApproval = false
-				m.pendingApprovalID = ""
-				m.pendingApprovalType = ""
+				}) {
+					return m, m.appendWarningBlock("Reply not sent — press Enter to try again.")
+				}
 				// Approving a plan exits plan mode server-side (the PlanModeTracker
 				// stops gating writes), so mirror that locally. Denial leaves the
 				// mode on — the agent will re-plan and gate-out again on the next
@@ -464,10 +927,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if wasPlanApproval && approved {
 					m.planMode = false
 				}
-				m.textInput.Prompt = "❯ "
-				m.textInput.PromptStyle = promptStyle
-				m.textInput.Placeholder = "Send a message..."
-				m.textInput.Reset()
+				m.clearPendingPrompt()
 				choiceCmd := m.commitBlock(block{
 					kind:     blockApprovalChoice,
 					approved: approved,
@@ -483,13 +943,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tiCmd
 		}
 
-		if msg.Type == tea.KeyEnter {
+		if keyStr == "enter" {
 			if m.busy {
 				// Agent is mid-turn — leave the typed text in the input so
 				// the user can send it after the next UITaskIdle.
 				return m, nil
 			}
-			text := strings.TrimSpace(m.textInput.Value())
+			raw := m.textInput.Value()
+			// Backslash-Enter: a trailing `\` rewrites this Enter from submit
+			// to newline, so users on terminals that can't distinguish
+			// Shift+Enter still have a way to add a line.
+			if stripped, ok := strings.CutSuffix(raw, "\\"); ok {
+				m.textInput.SetValue(stripped)
+				m.textInput.InsertRune('\n')
+				return m, nil
+			}
+			text := strings.TrimSpace(raw)
 			// Typing `quit` or `exit` and pressing Enter cleanly closes the
 			// session, complementing Ctrl+C / Ctrl+D for users who reach for
 			// shell-style commands first. Strict whole-input match so messages
@@ -504,7 +973,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						Type:    userEventUserMessage,
 						Content: text,
 					},
-					planMode: m.planMode,
+					planMode:       m.planMode,
+					approvalMode:   m.approvalMode,
+					permissionMode: m.permissionMode,
 				})
 				if sent {
 					// Render optimistically so the user sees their message in
@@ -513,6 +984,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// UIUserMessage handler to avoid duplicates.
 					userCmd := m.appendUserMessageBlock(text)
 					m.pendingUserEchoes = append(m.pendingUserEchoes, text)
+					// Record the prompt for up/down history recall. Skip a
+					// consecutive duplicate so mashing the same message
+					// doesn't bloat the history.
+					if n := len(m.history); n == 0 || m.history[n-1] != text {
+						m.history = append(m.history, text)
+					}
+					m.historyIdx = len(m.history)
+					m.historyDraft = ""
 					// Freeze the plan-mode affordance: planMode has now been
 					// committed to the dispatcher and any later Shift+Tab
 					// would be a no-op on the server.
@@ -521,6 +1000,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			return m, nil
+		}
+
+		// Up/Down recall prompt history when the cursor sits on the edge line
+		// of the input — mirroring shell history. Mid-buffer they fall through
+		// to the textarea's line movement. No footer hint is shown, by design.
+		if keyStr == "up" && m.textInput.Line() == 0 {
+			if m.historyPrev() {
+				return m, nil
+			}
+		}
+		if keyStr == "down" && m.textInput.Line() == m.textInput.LineCount()-1 {
+			if m.historyNext() {
+				return m, nil
+			}
 		}
 
 		// Pass to text input for typing. The terminal's own scrollback is
@@ -542,32 +1035,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case UIAssistantMessage:
-		// Any IsFinal=true assistant_message is a complete utterance and must be
-		// committed to scrollback — including hand-offs (HasPendingCLIWork=true),
-		// where the agent's commentary precedes a CLI tool call. HasPendingCLIWork
-		// only governs busy-state management (see applyBusyForEvent); it must not
-		// gate commit, otherwise hand-off commentary lives only in the live frame
-		// and is overwritten by the next hand-off / final message.
-		// The empty-content guard avoids a phantom marker for is_final=true
-		// messages that arrive with no text (e.g. a server-side hand-off finalized
-		// once tool calls were reconciled).
-		if msg.IsFinal {
-			m.removeBlockKind(blockAssistantStreaming)
-			if msg.Content != "" {
-				cmds = append(cmds, m.commitBlock(block{kind: blockAssistantFinal, raw: msg.Content}))
-			}
-		} else if msg.Content != "" {
-			if idx := m.findBlockKind(blockAssistantStreaming); idx >= 0 {
-				m.blocks[idx].raw = msg.Content
-				m.renderBlock(&m.blocks[idx])
-			} else {
-				m.appendRenderedBlock(block{kind: blockAssistantStreaming, raw: msg.Content})
-			}
+		if msg.Content != "" {
+			cmds = append(cmds, m.commitBlock(block{kind: blockAssistantFinal, raw: msg.Content}))
 		}
 		cmds = append(cmds, m.applyBusyForEvent(msg))
 		cmds = append(cmds, waitForEvent(m.eventCh))
 
 	case UIToolStarted:
+		m.toolHistory = appendToolStart(m.toolHistory, msg.Name, msg.Args)
+		if m.overlayActive {
+			m.overlay.Refresh(m.toolHistory)
+		}
 		cmds = append(cmds, m.applyBusyForEvent(msg))
 		cmds = append(cmds, waitForEvent(m.eventCh))
 
@@ -576,14 +1054,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, waitForEvent(m.eventCh))
 
 	case UIToolCompleted:
-		marker := toolOKMarker
-		if msg.IsError {
-			marker = toolErrMarker
+		completeToolCall(m.toolHistory, msg.Name, msg.Result, msg.IsError)
+		if m.overlayActive {
+			m.overlay.Refresh(m.toolHistory)
 		}
-		cmds = append(cmds, m.commitBlock(block{
-			kind:     blockToolComplete,
-			rendered: "  " + marker + " " + styledToolLabel(msg.Name, msg.Args),
-		}))
+		cmds = append(cmds, m.commitBlock(toolCompletedBlock(msg.Name, msg.Args, msg.IsError)))
 		// Keep the busy block alive across the inter-tool gap so the spinner
 		// stays visible while the agent decides its next move.
 		cmds = append(cmds, m.applyBusyForEvent(msg))
@@ -597,6 +1072,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case UIWarning:
 		cmds = append(cmds, m.applyBusyForEvent(msg))
 		cmds = append(cmds, m.appendWarningBlock(msg.Message))
+		cmds = append(cmds, waitForEvent(m.eventCh))
+
+	case UICancelFailed:
+		// The dispatcher gave up delivering the cancel. Clear the cancelling
+		// substate so ESC works again, and restore a live spinner label — the
+		// turn is still running. Deliberately not routed through
+		// labelForUIEvent: a failure arriving after the turn already ended
+		// must not resurrect the spinner.
+		m.cancelling = false
+		if m.busy {
+			cmds = append(cmds, m.showBusy(thinkingLabel, shimmerVerb))
+		}
+		cmds = append(cmds, m.appendWarningBlock("Cancel failed: "+msg.Message+" — press Esc to retry."))
+		cmds = append(cmds, waitForEvent(m.eventCh))
+
+	case UIReconnecting:
+		cmds = append(cmds, m.applyBusyForEvent(msg))
+		cmds = append(cmds, waitForEvent(m.eventCh))
+
+	case UIReconnected:
+		cmds = append(cmds, m.applyBusyForEvent(msg))
 		cmds = append(cmds, waitForEvent(m.eventCh))
 
 	case UICancelled:
@@ -613,7 +1109,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// arrives, so emit the URL as its own line rather than re-rendering.
 		// OSC 8 wraps the URL so supporting terminals render it as clickable.
 		m.welcome.consoleURL = msg.URL
-		cmds = append(cmds, tea.Println("  "+inputHintStyle.Render("⟡ "+osc8Hyperlink(msg.URL, msg.URL))))
+		// CreateNeoTask sends UISessionURL immediately after taskID is set,
+		// so this is the natural moment to lift the post-Enter toggle freeze.
+		m.taskCreated = true
+		cmds = append(cmds, m.printlnBlock("  "+inputHintStyle.Render("⟡ "+colors.Always.Hyperlink(msg.URL, msg.URL))))
 		cmds = append(cmds, waitForEvent(m.eventCh))
 
 	case UIUserMessage:
@@ -695,7 +1194,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.renderBlock(&m.blocks[idx])
 			// done==true flips it from live to committed; emit to scrollback.
 			if rendered := m.blocks[idx].rendered; rendered != "" {
-				cmds = append(cmds, tea.Println(rendered))
+				cmds = append(cmds, m.printlnBlock(rendered))
+			}
+		}
+		cmds = append(cmds, m.applyBusyForEvent(msg))
+		cmds = append(cmds, waitForEvent(m.eventCh))
+
+	case UITodoList:
+		// In plan mode, hold the list until plan_exit so the tasks land
+		// inside the same block as the plan. Outside plan mode commit
+		// immediately so status flips show up in scrollback.
+		if len(msg.Items) > 0 {
+			if m.planMode {
+				m.pendingTodos = msg.Items
+			} else {
+				cmds = append(cmds, m.commitBlock(block{kind: blockTodoList, todos: msg.Items}))
 			}
 		}
 		cmds = append(cmds, m.applyBusyForEvent(msg))
@@ -706,22 +1219,47 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pendingApproval = true
 		m.pendingApprovalID = msg.ApprovalID
 		m.pendingApprovalType = msg.ApprovalType
-		if m.pendingApprovalType == approvalTypePlanExit {
-			// The plan body is authored as markdown and lives in
-			// PlanDescription; msg.Message is just a generic intro.
-			cmds = append(cmds, m.commitBlock(block{kind: blockApprovalPlan, raw: msg.PlanDescription}))
-			m.textInput.Prompt = "Approve plan? [y to approve / reason to deny]: "
-		} else {
-			cmds = append(cmds, m.commitBlock(block{kind: blockApprovalGeneral, raw: msg.Message}))
-			m.textInput.Prompt = "Approve? [y to approve / reason to deny]: "
-		}
-		m.textInput.PromptStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
+		m.pendingIsQuestion = false
 		m.textInput.Placeholder = ""
 		m.textInput.Reset()
+		switch {
+		case m.pendingApprovalType == approvalTypePlanExit:
+			// The plan body is authored as markdown and lives in
+			// PlanDescription; msg.Message is just a generic intro.
+			planBlock := block{kind: blockApprovalPlan, raw: msg.PlanDescription, todos: m.pendingTodos}
+			m.pendingTodos = nil
+			cmds = append(cmds, m.commitBlock(planBlock))
+			m.approvalPromptText = warningStyle.Render("Approve plan? [y to approve / reason to deny]:")
+		case isAskUserToolName(msg.ToolName):
+			m.pendingIsQuestion = true
+			cmds = append(cmds, m.commitBlock(block{kind: blockQuestion, raw: msg.Message}))
+			m.approvalPromptText = promptStyle.Render("Your answer:")
+		default:
+			cmds = append(cmds, m.commitBlock(block{kind: blockApprovalGeneral, raw: msg.Message}))
+			m.approvalPromptText = warningStyle.Render("Approve? [y to approve / reason to deny]:")
+		}
+		cmds = append(cmds, waitForEvent(m.eventCh))
+
+	case UIApprovalResolved:
+		// Discriminator: pendingApproval is still true iff the cloud auto-
+		// resolved this request server-side (under ApprovalMode=auto/balanced).
+		// The manual path clears state locally on Enter before sending its
+		// user_confirmation upstream, so when the cloud echoes that back here
+		// pendingApproval is already false — and we no-op, which is correct.
+		// The ID match guards against a stale resolved event arriving after
+		// the user has already moved on to a different approval.
+		if m.pendingApproval && msg.ApprovalID == m.pendingApprovalID {
+			cmds = append(cmds, m.commitBlock(block{
+				kind:           blockApprovalAuto,
+				approved:       msg.Approved,
+				autoIsQuestion: m.pendingIsQuestion,
+			}))
+			m.clearPendingPrompt()
+		}
 		cmds = append(cmds, waitForEvent(m.eventCh))
 
 	default:
-		// Pass unhandled messages to textinput (e.g. blink).
+		// Pass unhandled messages to the textarea (e.g. blink).
 		var tiCmd tea.Cmd
 		m.textInput, tiCmd = m.textInput.Update(msg)
 		cmds = append(cmds, tiCmd)
@@ -733,15 +1271,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // View returns the rendered live frame: live blocks (busy spinner, in-flight
 // streaming, in-flight pulumi op) above the input bar. Completed blocks aren't
 // drawn here — they were committed to terminal scrollback via tea.Println as
-// soon as they reached a terminal state.
-func (m Model) View() string {
-	hintText := "enter to send · shift+tab to toggle plan mode · ctrl+c to quit"
+// soon as they reached a terminal state. When the overlay is open the
+// inline frame is suspended and the alt-screen overlay view is returned
+// instead (with View.AltScreen=true so bubbletea v2 enters the alt buffer).
+func (m Model) View() tea.View {
+	if m.overlayActive {
+		v := tea.NewView(m.overlay.View())
+		v.AltScreen = true
+		return v
+	}
+	return tea.NewView(m.viewString())
+}
+
+// viewString builds the live frame as a plain string. Kept separate from View
+// so tests (and the View() wrapper) can compose its output without unpacking
+// the tea.View struct.
+func (m Model) viewString() string {
+	hintText := "enter to send · shift+tab plan · ctrl+a auto-approval · " +
+		"ctrl+r read-only · ctrl+o tool details · ctrl+c to quit"
 	if m.busy {
-		hintText = "agent is working · enter disabled · esc or ctrl+c to cancel"
+		hintText = "agent is working · enter disabled · ctrl+o tool details · esc or ctrl+c to cancel"
 	}
 	hint := "  "
-	if m.planMode {
-		hint += planAccentStyle.Render("⏸ plan mode")
+	chips := m.modeChips()
+	if chips != "" {
+		hint += chips
 		hintText = " · " + hintText
 	}
 	if m.ctrlCArmed {
@@ -752,17 +1306,82 @@ func (m Model) View() string {
 		hint += inputHintStyle.Render(hintText)
 	}
 
-	parts := make([]string, 0, 3)
+	// Lead with an empty line so the live frame (or, when idle, the prompt
+	// itself) is always separated from the last block in scrollback by a
+	// blank gap line. The busy spinner / streaming reply / in-flight pulumi
+	// op deliberately sit directly above the prompt with no gap — they read
+	// as part of the same input zone, and a chat-style spinner pinned to the
+	// prompt is what users expect. The prompt and hint stay adjacent for
+	// the same reason.
+	parts := make([]string, 0, 5)
+	parts = append(parts, "")
 	if live := m.liveView(); live != "" {
 		parts = append(parts, live)
 	}
-	parts = append(parts, m.textInput.View(), hint)
+	if m.approvalPromptText != "" {
+		parts = append(parts, "  "+m.approvalPromptText)
+	}
+	parts = append(parts, m.inputView(), hint)
 	return strings.Join(parts, "\n")
+}
+
+func (m Model) inputView() string {
+	ti := m.textInput
+	ti.SetWidth(max(m.liveWidth(), 3))
+	return ti.View()
+}
+
+func (m Model) prepareInitialScrollback(width, height int) (Model, string) {
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: height})
+	prepared := updated.(Model)
+	rendered := prepared.committedScrollback()
+	prepared.hasEmittedScrollback = true
+	return prepared, rendered
+}
+
+// modeChips renders the status-bar chips for the three independent mode axes
+// (plan, approval, permission). Default values are omitted so the status bar
+// stays uncluttered until the user opts into something non-default.
+func (m Model) modeChips() string {
+	var chips []string
+	if m.planMode {
+		chips = append(chips, planAccentStyle.Render("⏸ plan mode"))
+	}
+	switch m.approvalMode {
+	case client.NeoApprovalModeBalanced:
+		chips = append(chips, planAccentStyle.Render("⚖ balanced"))
+	case client.NeoApprovalModeAuto:
+		chips = append(chips, planAccentStyle.Render("⚡ auto-approve"))
+	case client.NeoApprovalModeManual:
+		// Manual is the default — no chip, the status bar stays uncluttered.
+	}
+	if m.permissionMode == client.NeoPermissionModeReadOnly {
+		chips = append(chips, planAccentStyle.Render("⊘ read-only"))
+	}
+	return strings.Join(chips, " ")
+}
+
+// rebuildMarkdownRenderer constructs a new glamour renderer at the current
+// live width and a style matching the terminal background. Glamour bakes both
+// in at construction, so callers rebuild on resize. We pick the style
+// explicitly rather than via glamour.WithAutoStyle, which queries the terminal
+// in-band and would race bubbletea's input reader (see runNeo).
+func (m *Model) rebuildMarkdownRenderer() {
+	style := "dark"
+	if !m.hasDarkBackground {
+		style = "light"
+	}
+	if r, err := glamour.NewTermRenderer(
+		glamour.WithStandardStyle(style),
+		glamour.WithWordWrap(m.liveWidth()-4),
+	); err == nil {
+		m.mdRenderer = r
+	}
 }
 
 // liveWidth returns the width to use when rendering live-frame content:
 // the terminal width minus a small cushion that keeps glamour, lipgloss,
-// and the textinput off the wrap column.
+// and the textarea off the wrap column.
 func (m *Model) liveWidth() int {
 	const (
 		margin         = 4
@@ -775,10 +1394,10 @@ func (m *Model) liveWidth() int {
 }
 
 // liveView renders only the in-flight blocks that should occupy the live
-// frame: busy spinner (always pinned at the bottom of the live region), an
-// in-flight streaming assistant message, and an open pulumi op block. The
-// busy block's spinner glyph is read from m.spinner.View() at render time so
-// the animation tracks the current frame without re-caching per block.
+// frame: busy spinner (always pinned at the bottom of the live region) and
+// an open pulumi op block. The busy block's spinner glyph is read from
+// m.spinner.View() at render time so the animation tracks the current frame
+// without re-caching per block.
 //
 // We deliberately use strings.Join instead of lipgloss.JoinVertical:
 // JoinVertical pads every line to the widest constituent's column count with
@@ -792,7 +1411,7 @@ func (m *Model) liveView() string {
 			continue
 		}
 		if b.kind == blockBusy {
-			parts = append(parts, "  "+m.spinner.View()+" "+shimmerLabel(b.label, b.shimmer, m.frame))
+			parts = append(parts, "  "+m.spinner.View()+" "+shimmerLabel(b.label, b.shimmer, m.frame, m.hasDarkBackground))
 		} else {
 			parts = append(parts, b.rendered)
 		}
@@ -800,26 +1419,173 @@ func (m *Model) liveView() string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return strings.Join(parts, "\n")
+	// "\n\n" separator gives one blank line between live blocks (e.g. an
+	// in-flight pulumi op stack and the busy spinner pinned beneath it) so
+	// the live frame matches the breathing room used between committed blocks
+	// in scrollback. Empty separator lines are safe under the inline-renderer
+	// width constraint above — only wide lines wrap on resize.
+	return strings.Join(parts, "\n\n")
 }
 
 // isLiveKind reports whether a block belongs in the live frame (true) or has
 // been committed to terminal scrollback (false).
 func isLiveKind(b block) bool {
 	switch b.kind {
-	case blockBusy, blockAssistantStreaming:
+	case blockBusy:
 		return true
 	case blockPulumiOp:
 		return b.pulumi != nil && !b.pulumi.done
 	case blockToolComplete, blockAssistantFinal, blockError, blockWarning,
 		blockCancelled, blockUserMessage, blockApprovalPlan,
-		blockApprovalGeneral, blockApprovalChoice:
+		blockApprovalGeneral, blockApprovalChoice, blockApprovalAuto,
+		blockTodoList, blockQuestion, blockAnswerSubmitted:
 		return false
 	}
 	return false
 }
 
 func isCommittedKind(b block) bool { return !isLiveKind(b) }
+
+func (m *Model) stageBlock(b block) {
+	m.renderBlock(&b)
+	m.appendBlock(b)
+}
+
+func (m *Model) applyHistoryEvent(ev UIEvent) {
+	switch msg := ev.(type) {
+	case UIAssistantMessage:
+		if msg.Content != "" {
+			m.stageBlock(block{kind: blockAssistantFinal, raw: msg.Content})
+		}
+		_ = m.applyBusyForEvent(msg)
+		m.clearStaleHistoryApproval(msg)
+	case UIToolStarted:
+		m.toolHistory = appendToolStart(m.toolHistory, msg.Name, msg.Args)
+		_ = m.applyBusyForEvent(msg)
+	case UIToolProgress:
+		_ = m.applyBusyForEvent(msg)
+	case UIToolCompleted:
+		completeToolCall(m.toolHistory, msg.Name, msg.Result, msg.IsError)
+		m.stageBlock(toolCompletedBlock(msg.Name, msg.Args, msg.IsError))
+		_ = m.applyBusyForEvent(msg)
+	case UIError:
+		_ = m.applyBusyForEvent(msg)
+		m.stageBlock(block{kind: blockError, raw: msg.Message})
+		m.clearStaleHistoryApproval(msg)
+	case UIWarning:
+		_ = m.applyBusyForEvent(msg)
+		m.stageBlock(block{kind: blockWarning, raw: msg.Message})
+	case UIReconnecting, UIReconnected, UIAwaitingApprovals, UIContextCompression:
+		_ = m.applyBusyForEvent(msg)
+	case UICancelled:
+		_ = m.applyBusyForEvent(msg)
+		m.stageBlock(block{kind: blockCancelled, raw: "Session cancelled."})
+		m.clearStaleHistoryApproval(msg)
+	case UITaskIdle:
+		_ = m.applyBusyForEvent(msg)
+		m.clearStaleHistoryApproval(msg)
+	case UISessionURL:
+		m.welcome.consoleURL = msg.URL
+		m.taskCreated = true
+	case UIUserMessage:
+		m.stageBlock(block{kind: blockUserMessage, raw: msg.Content})
+		_ = m.applyBusyForEvent(msg)
+	case UIApprovalRequest:
+		_ = m.applyBusyForEvent(msg)
+		m.pendingApproval = true
+		m.pendingApprovalID = msg.ApprovalID
+		m.pendingApprovalType = msg.ApprovalType
+		m.pendingIsQuestion = false
+		m.textInput.Placeholder = ""
+		m.textInput.Reset()
+		switch {
+		case m.pendingApprovalType == approvalTypePlanExit:
+			m.stageBlock(block{kind: blockApprovalPlan, raw: msg.PlanDescription, todos: m.pendingTodos})
+			m.pendingTodos = nil
+			m.approvalPromptText = warningStyle.Render("Approve plan? [y to approve / reason to deny]:")
+		case isAskUserToolName(msg.ToolName):
+			m.pendingIsQuestion = true
+			m.stageBlock(block{kind: blockQuestion, raw: msg.Message})
+			m.approvalPromptText = promptStyle.Render("Your answer:")
+		default:
+			m.stageBlock(block{kind: blockApprovalGeneral, raw: msg.Message})
+			m.approvalPromptText = warningStyle.Render("Approve? [y to approve / reason to deny]:")
+		}
+	case UIApprovalResolved:
+		if m.pendingApproval && msg.ApprovalID == m.pendingApprovalID {
+			m.stageBlock(block{
+				kind:           blockApprovalAuto,
+				approved:       msg.Approved,
+				autoIsQuestion: m.pendingIsQuestion,
+			})
+			m.clearPendingPrompt()
+		}
+	case UIPulumiStart:
+		if idx := m.findOpenPulumiBlock(msg.ToolName); idx < 0 {
+			m.stageBlock(block{kind: blockPulumiOp, pulumi: &pulumiBlockState{
+				toolName:      msg.ToolName,
+				stackName:     msg.StackName,
+				isPreview:     msg.IsPreview,
+				resourceByURN: map[string]int{},
+			}})
+		}
+		_ = m.applyBusyForEvent(msg)
+	case UIPulumiResource:
+		if idx := m.findOpenPulumiBlock(msg.ToolName); idx >= 0 {
+			m.blocks[idx].pulumi.addResource(msg.Op, msg.URN, msg.Type, msg.Status)
+			m.renderBlock(&m.blocks[idx])
+		}
+		_ = m.applyBusyForEvent(msg)
+	case UIPulumiDiag:
+		if idx := m.findOpenPulumiBlock(msg.ToolName); idx >= 0 {
+			st := m.blocks[idx].pulumi
+			st.diags = append(st.diags, pulumiDiagRow{
+				severity: msg.Severity,
+				message:  msg.Message,
+				urn:      msg.URN,
+			})
+			m.renderBlock(&m.blocks[idx])
+		}
+		_ = m.applyBusyForEvent(msg)
+	case UIPulumiEnd:
+		if idx := m.findOpenPulumiBlock(msg.ToolName); idx >= 0 {
+			st := m.blocks[idx].pulumi
+			st.counts = msg.Counts
+			st.elapsed = msg.Elapsed
+			st.err = msg.Err
+			st.done = true
+			m.renderBlock(&m.blocks[idx])
+		}
+		_ = m.applyBusyForEvent(msg)
+	case UITodoList:
+		if len(msg.Items) > 0 {
+			if m.planMode {
+				m.pendingTodos = msg.Items
+			} else {
+				m.stageBlock(block{kind: blockTodoList, todos: msg.Items})
+			}
+		}
+		_ = m.applyBusyForEvent(msg)
+	}
+}
+
+func toolCompletedBlock(name string, args json.RawMessage, isError bool) block {
+	marker := toolOKMarker
+	if isError {
+		marker = toolErrMarker
+	}
+	return block{
+		kind:     blockToolComplete,
+		rendered: "  " + marker + " " + styledToolLabel(name, args),
+	}
+}
+
+func (m *Model) clearStaleHistoryApproval(ev UIEvent) {
+	if !m.pendingApproval || !isFinalUIEvent(ev) {
+		return
+	}
+	m.clearPendingPrompt()
+}
 
 // commitBlock renders b, appends it to m.blocks, and returns a tea.Cmd that
 // prints the rendered string as new terminal scrollback. Returns nil when the
@@ -830,7 +1596,37 @@ func (m *Model) commitBlock(b block) tea.Cmd {
 	if b.rendered == "" {
 		return nil
 	}
-	return tea.Println(b.rendered)
+	return m.printlnBlock(b.rendered)
+}
+
+// committedScrollback returns the welcome banner followed by every committed
+// block's rendered text, in transcript order, joined with the same blank-line
+// separator printlnBlock puts between incremental prints — i.e. everything
+// that belongs in terminal scrollback, as one string ready for a single
+// atomic tea.Println. Used for the initial flush and to re-emit the
+// transcript after a suspend/resume.
+func (m Model) committedScrollback() string {
+	out := []string{m.welcome.View()}
+	for _, b := range m.blocks {
+		if isCommittedKind(b) && b.rendered != "" {
+			out = append(out, b.rendered)
+		}
+	}
+	return strings.Join(out, "\n\n")
+}
+
+// printlnBlock emits rendered to scrollback, prepending a blank line so each
+// committed block has visual breathing room from whatever came before. The
+// very first emission (the welcome banner) skips the leading newline so the
+// session doesn't open with empty space above the banner. Every other
+// scrollback emission in the TUI must go through this helper rather than
+// calling tea.Println directly so spacing stays uniform across block kinds.
+func (m *Model) printlnBlock(rendered string) tea.Cmd {
+	if !m.hasEmittedScrollback {
+		m.hasEmittedScrollback = true
+		return tea.Println(rendered)
+	}
+	return tea.Println("\n" + rendered)
 }
 
 // applyBusyForEvent is the single point that decides whether the busy
@@ -841,6 +1637,13 @@ func (m *Model) commitBlock(b block) tea.Cmd {
 // the user's cancel request is in flight).
 func (m *Model) applyBusyForEvent(ev UIEvent) tea.Cmd {
 	if isFinalUIEvent(ev) {
+		if m.cancelling {
+			// The turn the pending cancel targeted is over — tell the
+			// dispatcher to drop its retry so it can't fire into a later turn.
+			// A dropped send is backstopped dispatcher-side: any later
+			// non-cancel user event also disarms the stale cancel.
+			m.sendOut(outboundEvent{abandonCancel: true})
+		}
 		m.cancelling = false
 		m.endBusy()
 		return nil
@@ -853,6 +1656,16 @@ func (m *Model) applyBusyForEvent(ev UIEvent) tea.Cmd {
 		// Non-opinionated event (warning, foreign user message, session URL,
 		// non-final tick): leave the busy state exactly as it is.
 		return nil
+	}
+	// Tool lifecycle events relabel an existing busy indicator but never
+	// start one from idle: a killed tool's late UIToolCompleted arrives
+	// after the cancelled event already ended the turn, and resurrecting
+	// the spinner then would block input forever.
+	switch ev.(type) {
+	case UIToolStarted, UIToolProgress, UIToolCompleted:
+		if !m.busy {
+			return nil
+		}
 	}
 	return m.showBusy(label, shim)
 }
@@ -889,6 +1702,10 @@ func (m *Model) labelForUIEvent(ev UIEvent) (string, shimmerKind, bool) {
 		return "Awaiting approvals...", shimmerVerb, true
 	case UIContextCompression:
 		return "Compressing context...", shimmerVerb, true
+	case UIReconnecting:
+		return "Reconnecting...", shimmerVerb, true
+	case UIReconnected:
+		return thinkingLabel, shimmerVerb, true
 	}
 	return "", 0, false
 }
@@ -916,6 +1733,18 @@ func (m *Model) appendUserMessageBlock(content string) tea.Cmd {
 	return m.commitBlock(block{kind: blockUserMessage, raw: content})
 }
 
+// clearPendingPrompt resets all pendingApproval/pendingIsQuestion state and
+// returns the text input to its default "send a message" appearance.
+func (m *Model) clearPendingPrompt() {
+	m.pendingApproval = false
+	m.pendingApprovalID = ""
+	m.pendingApprovalType = ""
+	m.pendingIsQuestion = false
+	m.approvalPromptText = ""
+	m.textInput.Placeholder = "Send a message..."
+	m.textInput.Reset()
+}
+
 // appendBlock appends a non-busy block, keeping any existing blockBusy
 // pinned at the bottom.
 func (m *Model) appendBlock(b block) {
@@ -935,6 +1764,42 @@ func (m *Model) scheduleCtrlCDisarm() tea.Cmd {
 	return tea.Tick(ctrlCArmTimeout, func(time.Time) tea.Msg {
 		return ctrlCDisarmMsg{gen: gen}
 	})
+}
+
+// scheduleApprovalDebounce advances the approval-debounce generation and
+// returns a tea.Cmd that posts an approvalDebounceTickMsg after
+// modeToggleDebounce. The Update handler dispatches the PATCH only if the
+// tick's gen still matches the current one — a subsequent Ctrl+A press
+// advances the gen and silently retires the stale tick.
+func (m *Model) scheduleApprovalDebounce() tea.Cmd {
+	m.approvalDebounceGen++
+	gen := m.approvalDebounceGen
+	return tea.Tick(modeToggleDebounce, func(time.Time) tea.Msg {
+		return approvalDebounceTickMsg{gen: gen}
+	})
+}
+
+// schedulePermissionDebounce is the permission-mode counterpart to
+// scheduleApprovalDebounce.
+func (m *Model) schedulePermissionDebounce() tea.Cmd {
+	m.permissionDebounceGen++
+	gen := m.permissionDebounceGen
+	return tea.Tick(modeToggleDebounce, func(time.Time) tea.Msg {
+		return permissionDebounceTickMsg{gen: gen}
+	})
+}
+
+// tryStartCancel enqueues a user_cancel and enters the cancelling substate,
+// returning the "Cancelling..." spinner command. When the outbound channel is
+// full nothing was enqueued, so the model stays out of the cancelling substate
+// and warns instead — the next press retries. Shared by the ESC and Ctrl+C
+// handlers, which apply the same busy/approval/cancelling guards first.
+func (m *Model) tryStartCancel() tea.Cmd {
+	if !m.sendOut(outboundEvent{event: apitype.AgentUserEventCancel{Type: userEventUserCancel}}) {
+		return m.appendWarningBlock("Cancel not sent — press Esc or Ctrl+C to try again.")
+	}
+	m.cancelling = true
+	return m.showBusy("Cancelling...", shimmerVerb)
 }
 
 // sendOut is a non-blocking send on the outbound channel. Returns true on
@@ -979,15 +1844,24 @@ func (m *Model) findBlockKind(kind blockKind) int {
 }
 
 // renderBlock recomputes b.rendered from b.raw using the current terminal
-// width and markdown renderer. blockApprovalChoice is the one kind that
-// still renders when raw is empty (its verdict is carried by b.approved).
+// width and markdown renderer. blockApprovalChoice and blockApprovalAuto are
+// the two kinds that still render when raw is empty (their state is carried
+// by b.approved / b.autoIsQuestion instead).
 func (m *Model) renderBlock(b *block) {
 	if b.kind == blockApprovalChoice {
 		m.renderApprovalChoice(b)
 		return
 	}
+	if b.kind == blockApprovalAuto {
+		m.renderApprovalAuto(b)
+		return
+	}
 	if b.kind == blockPulumiOp {
 		b.rendered = m.renderPulumiBlock(b.pulumi)
+		return
+	}
+	if b.kind == blockTodoList {
+		b.rendered = renderHeaderedBlock(todoListHeader, renderTodoLines(b.todos))
 		return
 	}
 	if b.raw == "" {
@@ -1001,23 +1875,77 @@ func (m *Model) renderBlock(b *block) {
 	case blockCancelled:
 		b.rendered = renderIndented(cancelledStyle, m.width, b.raw)
 	case blockUserMessage:
-		b.rendered = m.renderUserBubble(b.raw)
-	case blockAssistantStreaming:
-		b.rendered = renderAssistantStreaming(m.wrapPlain(b.raw))
+		b.rendered = m.renderUserMessage(b.raw)
 	case blockAssistantFinal:
-		b.rendered = renderAssistantFinal(m.renderMarkdown(b.raw))
+		b.rendered = m.renderAssistantFinal(m.renderMarkdown(b.raw))
 	case blockApprovalPlan:
 		header := planAccentStyle.Render("⏺ Proposed plan")
-		b.rendered = renderHeaderedBlock(header, m.renderMarkdown(b.raw))
+		body := m.renderMarkdown(b.raw)
+		// Fold any todos buffered during plan mode into the plan body. A
+		// blank line separates them from the plan markdown so glamour's
+		// last paragraph doesn't visually run into the Tasks header.
+		if len(b.todos) > 0 {
+			body = strings.TrimRight(body, "\n") + "\n\nTasks:\n" + renderTodoLines(b.todos)
+		}
+		b.rendered = renderHeaderedBlock(header, body)
 	case blockApprovalGeneral:
 		header := warningStyle.Render("⚠ Approval required")
 		b.rendered = renderHeaderedBlock(header, m.wrapPlain(b.raw))
+	case blockQuestion:
+		// Cyan promptStyle (matches the ❯ input prompt) so the header reads
+		// as an input affordance, not a warning.
+		header := promptStyle.Render("◆ Question")
+		b.rendered = renderHeaderedBlock(header, m.wrapPlain(b.raw))
+	case blockAnswerSubmitted:
+		answered := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("✎ Answered")
+		b.rendered = renderIndented(lipgloss.NewStyle(), m.width, answered+" — "+b.raw)
 	case blockBusy, blockToolComplete:
 		// No raw: blockBusy renders live from label, blockToolComplete is
 		// pre-styled at event time.
-	case blockApprovalChoice, blockPulumiOp:
-		// Unreachable: both are handled by early returns above.
+	case blockApprovalChoice, blockApprovalAuto, blockPulumiOp, blockTodoList:
+		// Unreachable: handled by early returns above.
 	}
+}
+
+// renderTodoLines formats todos as one ASCII checkbox per line, sorted by
+// Index so the agent's intended ordering survives JSON round-tripping.
+func renderTodoLines(items []UITodoItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	sorted := append([]UITodoItem(nil), items...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Index < sorted[j].Index })
+	lines := make([]string, 0, len(sorted))
+	for _, it := range sorted {
+		var marker, content string
+		switch it.Status {
+		case "completed":
+			marker, content = "[x]", todoCompletedStyle.Render(it.Content)
+		case "in_progress":
+			marker, content = "[~]", todoActiveStyle.Render(it.Content)
+		default:
+			marker, content = "[ ]", it.Content
+		}
+		lines = append(lines, marker+" "+content)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// renderApprovalAuto renders a feedback block committed when the cloud
+// auto-resolves a pending approval/question under ApprovalMode=auto or
+// balanced. The verb depends on what was asked (approval vs ask-user) and
+// whether the cloud reported ok=true; today auto-deny doesn't exist on the
+// cloud side but we render it anyway in case that changes.
+func (m *Model) renderApprovalAuto(b *block) {
+	verb := "Auto-approved"
+	switch {
+	case !b.approved:
+		verb = "Auto-denied"
+	case b.autoIsQuestion:
+		verb = "Auto-answered"
+	}
+	style := lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+	b.rendered = "  " + style.Render("⚡ "+verb)
 }
 
 func (m *Model) renderApprovalChoice(b *block) {
@@ -1033,18 +1961,25 @@ func (m *Model) renderApprovalChoice(b *block) {
 	b.rendered = renderIndented(lipgloss.NewStyle(), m.width, denied+" — "+b.raw)
 }
 
-// renderUserBubble renders a user-chat bubble. Short messages hug their
-// content; only overflow triggers Width, which both wraps and pads so the
-// background colour fills every wrapped line evenly.
-func (m *Model) renderUserBubble(content string) string {
+// renderUserMessage renders an echoed user message: the cyan-bold ❯ prefix
+// marks it as user input, the content renders plain so it reads on any
+// background. Continuation lines indent two spaces so they sit under the
+// message body, not under the prompt glyph.
+func (m *Model) renderUserMessage(content string) string {
 	prefix := promptStyle.Render("❯") + " " // visible width 2
-	padded := " " + content + " "
-	bubbleWidth := max(m.liveWidth()-2, 8)
-	style := userMsgBubble
-	if m.width > 4 && lipgloss.Width(padded) > bubbleWidth {
-		style = style.Width(bubbleWidth)
+	wrap := m.liveWidth() - 2
+	if wrap < 4 {
+		return prefix + content
 	}
-	return prefix + style.Render(padded)
+	lines := strings.Split(wordwrap.String(content, wrap), "\n")
+	var sb strings.Builder
+	sb.WriteString(prefix)
+	sb.WriteString(lines[0])
+	for _, line := range lines[1:] {
+		sb.WriteString("\n  ")
+		sb.WriteString(line)
+	}
+	return sb.String()
 }
 
 // wrapPlain word-wraps non-markdown text to the safe live width (m.liveWidth)
@@ -1059,11 +1994,6 @@ func (m *Model) wrapPlain(text string) string {
 		return linkifyURLs(text)
 	}
 	return linkifyURLs(wordwrap.String(text, w-4))
-}
-
-func (m *Model) appendRenderedBlock(b block) {
-	m.renderBlock(&b)
-	m.appendBlock(b)
 }
 
 // renderMarkdown renders text through glamour, falling back to plain text.
@@ -1093,22 +2023,21 @@ func renderHeaderedBlock(header, body string) string {
 	return lipgloss.JoinVertical(lipgloss.Left, first, indented)
 }
 
-// renderAssistantFinal renders a final assistant message with a white circle marker.
-func renderAssistantFinal(rendered string) string {
+// finalMarker returns the ⏺ glyph for a final assistant message, colored
+// to contrast with the terminal background (white on dark, black on light).
+func (m *Model) finalMarker() string {
+	fg := lipgloss.LightDark(m.hasDarkBackground)(lipgloss.Color("0"), lipgloss.Color("15"))
+	return lipgloss.NewStyle().Foreground(fg).Render("⏺")
+}
+
+// renderAssistantFinal renders a final assistant message with a circle marker.
+func (m *Model) renderAssistantFinal(rendered string) string {
 	trimmed := strings.TrimLeft(rendered, "\n ")
 	if trimmed == "" {
 		return ""
 	}
 	firstLine, rest, _ := strings.Cut(trimmed, "\n")
-	return renderHeaderedBlock(finalMarker+" "+firstLine, rest)
-}
-
-// renderAssistantStreaming renders streaming text with a dim indicator.
-func renderAssistantStreaming(text string) string {
-	if text == "" {
-		return ""
-	}
-	return "  " + text
+	return renderHeaderedBlock(m.finalMarker()+" "+firstLine, rest)
 }
 
 // waitForEvent returns a tea.Cmd that reads from the UIEvent channel.

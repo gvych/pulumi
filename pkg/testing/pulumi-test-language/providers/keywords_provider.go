@@ -18,12 +18,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/blang/semver"
 
 	"github.com/pulumi/pulumi/pkg/v3/codegen/schema"
+	"github.com/pulumi/pulumi/pkg/v3/resource/plugin"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/plugin"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 )
 
@@ -50,9 +51,9 @@ func (p *KeywordsProvider) properties() []string {
 
 func (p *KeywordsProvider) resourceTypes() []string {
 	return []string{
-		"keywords:index:Lambda",
 		"keywords:index:SomeResource",
 		"keywords:lambda:SomeResource",
+		"keywords:module:Lambda",
 	}
 }
 
@@ -66,7 +67,7 @@ func (p *KeywordsProvider) Configure(
 	return plugin.ConfigureResponse{}, nil
 }
 
-func (p *KeywordsProvider) Pkg() tokens.Package {
+func (p *KeywordsProvider) pkg() tokens.Package {
 	return "keywords"
 }
 
@@ -96,7 +97,7 @@ func (p *KeywordsProvider) GetSchema(
 	}
 
 	pkg := schema.PackageSpec{
-		Name:      p.Pkg().String(),
+		Name:      p.pkg().String(),
 		Version:   p.version(),
 		Resources: resources,
 	}
@@ -109,7 +110,7 @@ func (p *KeywordsProvider) CheckConfig(
 	_ context.Context, req plugin.CheckConfigRequest,
 ) (plugin.CheckConfigResponse, error) {
 	// Expect just the version
-	version, ok := req.News["version"]
+	version, ok := req.News.GetOk("version")
 	if !ok {
 		return plugin.CheckConfigResponse{
 			Failures: makeCheckFailure("version", "missing version"),
@@ -120,13 +121,13 @@ func (p *KeywordsProvider) CheckConfig(
 			Failures: makeCheckFailure("version", "version is not a string"),
 		}, nil
 	}
-	if version.StringValue() != p.version() {
+	if version.AsString() != p.version() {
 		return plugin.CheckConfigResponse{
 			Failures: makeCheckFailure("version", "version is not "+p.version()),
 		}, nil
 	}
 
-	if len(req.News) != 1 {
+	if req.News.Len() != 1 {
 		return plugin.CheckConfigResponse{
 			Failures: makeCheckFailure("", fmt.Sprintf("too many properties: %v", req.News)),
 		}, nil
@@ -136,12 +137,7 @@ func (p *KeywordsProvider) CheckConfig(
 }
 
 func (p *KeywordsProvider) isValidResourceType(t tokens.Type) bool {
-	for _, rt := range p.resourceTypes() {
-		if string(t) == rt {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.resourceTypes(), string(t))
 }
 
 func (p *KeywordsProvider) Check(

@@ -16,105 +16,37 @@ package providers
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 
+	pkgresource "github.com/pulumi/pulumi/pkg/v3/resource"
+
 	"github.com/pulumi/pulumi/sdk/v3/go/common/env"
+	"github.com/pulumi/pulumi/sdk/v3/go/property"
 
 	"github.com/blang/semver"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pulumi/pulumi/pkg/v3/resource/plugin"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/apitype"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/diag"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/providers"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
-	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/plugin"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
-type testPluginHost struct {
-	t             *testing.T
-	provider      func(descriptor workspace.PluginDescriptor) (plugin.Provider, error)
-	closeProvider func(provider plugin.Provider) error
-}
-
-func (host *testPluginHost) SignalCancellation() error {
-	return nil
-}
-
-func (host *testPluginHost) Close() error {
-	return nil
-}
-
-func (host *testPluginHost) ServerAddr() string {
-	host.t.Fatalf("Host RPC address not available")
-	return ""
-}
-
-func (host *testPluginHost) LoaderAddr() string {
-	host.t.Fatalf("Loader RPC address not available")
-	return ""
-}
-
-func (host *testPluginHost) Log(sev diag.Severity, urn resource.URN, msg string, streamID int32) {
-	host.t.Logf("[%v] %v@%v: %v", sev, urn, streamID, msg)
-}
-
-func (host *testPluginHost) LogStatus(sev diag.Severity, urn resource.URN, msg string, streamID int32) {
-	host.t.Logf("[%v] %v@%v: %v", sev, urn, streamID, msg)
-}
-
-func (host *testPluginHost) Analyzer(nm tokens.QName) (plugin.Analyzer, error) {
-	return nil, errors.New("unsupported")
-}
-
-func (host *testPluginHost) PolicyAnalyzer(name tokens.QName, path string,
-	opts *plugin.PolicyAnalyzerOptions,
-) (plugin.Analyzer, error) {
-	return nil, errors.New("unsupported")
-}
-
-func (host *testPluginHost) Provider(descriptor workspace.PluginDescriptor, e env.Env) (plugin.Provider, error) {
-	return host.provider(descriptor)
-}
-
-func (host *testPluginHost) LanguageRuntime(root string) (plugin.LanguageRuntime, error) {
-	return nil, errors.New("unsupported")
-}
-
-func (host *testPluginHost) EnsurePlugins(plugins []workspace.PluginDescriptor, kinds plugin.Flags) error {
-	return nil
-}
-
-func (host *testPluginHost) ResolvePlugin(
-	spec workspace.PluginDescriptor,
-) (*workspace.PluginInfo, error) {
-	return nil, nil
-}
-
-func (host *testPluginHost) GetProjectPlugins() []workspace.ProjectPlugin {
-	return nil
-}
-
-func (host *testPluginHost) GetRequiredPlugins(project string, info plugin.ProgramInfo,
-	kinds plugin.Flags,
-) ([]workspace.PluginInfo, error) {
-	return nil, nil
-}
-
-func (host *testPluginHost) StartDebugging(info plugin.DebuggingInfo) error {
-	return nil
-}
-
-func (host *testPluginHost) AttachDebugger(_ plugin.DebugSpec) bool {
-	return false
+// testLogF routes a host's log lines to the test's log, matching the behavior the registry tests
+// relied on before they used plugin.MockHost.
+func testLogF(t *testing.T) func(sev diag.Severity, urn resource.URN, msg string, streamID int32) {
+	return func(sev diag.Severity, urn resource.URN, msg string, streamID int32) {
+		t.Logf("[%v] %v@%v: %v", sev, urn, streamID, msg)
+	}
 }
 
 type testProvider struct {
@@ -123,14 +55,10 @@ type testProvider struct {
 	pkg         tokens.Package
 	version     semver.Version
 	configured  bool
-	checkConfig func(resource.URN, resource.PropertyMap,
-		resource.PropertyMap, bool) (resource.PropertyMap, []plugin.CheckFailure, error)
+	checkConfig func(resource.URN, property.Map,
+		property.Map, bool) (property.Map, []plugin.CheckFailure, error)
 	diffConfig func(resource.URN, resource.PropertyMap, resource.PropertyMap, bool, []string) (plugin.DiffResult, error)
-	config     func(resource.PropertyMap) error
-}
-
-func (prov *testProvider) Pkg() tokens.Package {
-	return prov.pkg
+	config     func(property.Map) error
 }
 
 func (prov *testProvider) GetSchema(
@@ -186,10 +114,16 @@ type providerLoader struct {
 	load    func() (plugin.Provider, error)
 }
 
+// newTestContext wraps a test host in a plugin context for constructing a Registry.
+func newTestContext(host plugin.Host) *plugin.Context {
+	return &plugin.Context{Host: host}
+}
+
 func newPluginHost(t *testing.T, loaders []*providerLoader) plugin.Host {
-	return &testPluginHost{
-		t: t,
-		provider: func(descriptor workspace.PluginDescriptor) (plugin.Provider, error) {
+	return &plugin.MockHost{
+		LogF:       testLogF(t),
+		LogStatusF: testLogF(t),
+		ProviderF: func(_ *plugin.Context, descriptor workspace.PluginDescriptor, _ env.Env) (plugin.Provider, error) {
 			var best *providerLoader
 			for _, l := range loaders {
 				if string(l.pkg) != descriptor.Name {
@@ -207,9 +141,6 @@ func newPluginHost(t *testing.T, loaders []*providerLoader) plugin.Host {
 				return nil, nil
 			}
 			return best.load()
-		},
-		closeProvider: func(provider plugin.Provider) error {
-			return nil
 		},
 	}
 }
@@ -232,9 +163,9 @@ func newLoader(t *testing.T, pkg, version string,
 	}
 }
 
-func newSimpleLoader(t *testing.T, pkg, version string, config func(resource.PropertyMap) error) *providerLoader {
+func newSimpleLoader(t *testing.T, pkg, version string, config func(property.Map) error) *providerLoader {
 	if config == nil {
-		config = func(resource.PropertyMap) error {
+		config = func(property.Map) error {
 			return nil
 		}
 	}
@@ -243,8 +174,8 @@ func newSimpleLoader(t *testing.T, pkg, version string, config func(resource.Pro
 			pkg:     pkg,
 			version: ver,
 			checkConfig: func(urn resource.URN, olds,
-				news resource.PropertyMap, allowUnknowns bool,
-			) (resource.PropertyMap, []plugin.CheckFailure, error) {
+				news property.Map, allowUnknowns bool,
+			) (property.Map, []plugin.CheckFailure, error) {
 				return news, nil, nil
 			},
 			diffConfig: func(urn resource.URN, olds, news resource.PropertyMap,
@@ -257,13 +188,13 @@ func newSimpleLoader(t *testing.T, pkg, version string, config func(resource.Pro
 	})
 }
 
-func newProviderState(pkg, name, id string, del bool, inputs resource.PropertyMap) *resource.State {
+func newProviderState(pkg, name, id string, del bool, inputs resource.PropertyMap) *pkgresource.State {
 	typ := providers.MakeProviderType(tokens.Package(pkg))
 	urn := resource.NewURN("test", "test", "", typ, name)
 	if inputs == nil {
 		inputs = resource.PropertyMap{}
 	}
-	return &resource.State{
+	return &pkgresource.State{
 		Type:   typ,
 		URN:    urn,
 		Custom: true,
@@ -276,17 +207,17 @@ func newProviderState(pkg, name, id string, del bool, inputs resource.PropertyMa
 func TestNewRegistryNoOldState(t *testing.T) {
 	t.Parallel()
 
-	r := NewRegistry(&testPluginHost{}, false, nil)
+	r := NewRegistry(newTestContext(&plugin.MockHost{}), false, nil)
 	require.NotNil(t, r)
 
-	r = NewRegistry(&testPluginHost{}, true, nil)
+	r = NewRegistry(newTestContext(&plugin.MockHost{}), true, nil)
 	require.NotNil(t, r)
 }
 
 func TestNewRegistryOldState(t *testing.T) {
 	t.Parallel()
 
-	olds := []*resource.State{
+	olds := []*pkgresource.State{
 		// Two providers from package A, each with a unique name and ID
 		newProviderState("pkgA", "a", "id1", false, nil),
 		newProviderState("pkgA", "b", "id2", false, nil),
@@ -309,7 +240,7 @@ func TestNewRegistryOldState(t *testing.T) {
 	}
 	host := newPluginHost(t, loaders)
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 	require.NotNil(t, r)
 
 	for _, old := range olds {
@@ -331,7 +262,7 @@ func TestNewRegistryOldState(t *testing.T) {
 
 		assert.True(t, p.(*testProvider).configured)
 
-		assert.Equal(t, providers.GetProviderPackage(old.Type), p.Pkg())
+		assert.Equal(t, providers.GetProviderPackage(old.Type), p.(*testProvider).pkg)
 
 		ver, err := GetProviderVersion(old.Inputs)
 		require.NoError(t, err)
@@ -346,7 +277,7 @@ func TestNewRegistryOldState(t *testing.T) {
 func TestCRUD(t *testing.T) {
 	t.Parallel()
 
-	olds := []*resource.State{
+	olds := []*pkgresource.State{
 		newProviderState("pkgA", "a", "id1", false, nil),
 		newProviderState("pkgB", "a", "id1", false, nil),
 		newProviderState("pkgC", "a", "id1", false, nil),
@@ -358,7 +289,7 @@ func TestCRUD(t *testing.T) {
 	}
 	host := newPluginHost(t, loaders)
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 	require.NotNil(t, r)
 
 	for _, old := range olds {
@@ -378,7 +309,7 @@ func TestCRUD(t *testing.T) {
 		assert.True(t, ok)
 		require.NotNil(t, p)
 
-		assert.Equal(t, providers.GetProviderPackage(old.Type), p.Pkg())
+		assert.Equal(t, providers.GetProviderPackage(old.Type), p.(*testProvider).pkg)
 	}
 
 	// Create a new provider for each package.
@@ -511,7 +442,7 @@ func TestCRUD(t *testing.T) {
 func TestCRUDPreview(t *testing.T) {
 	t.Parallel()
 
-	olds := []*resource.State{
+	olds := []*pkgresource.State{
 		newProviderState("pkgA", "a", "id1", false, nil),
 		newProviderState("pkgB", "a", "id1", false, nil),
 		newProviderState("pkgC", "a", "id1", false, nil),
@@ -526,8 +457,8 @@ func TestCRUDPreview(t *testing.T) {
 				pkg:     pkg,
 				version: ver,
 				checkConfig: func(urn resource.URN, olds,
-					news resource.PropertyMap, allowUnknowns bool,
-				) (resource.PropertyMap, []plugin.CheckFailure, error) {
+					news property.Map, allowUnknowns bool,
+				) (property.Map, []plugin.CheckFailure, error) {
 					return news, nil, nil
 				},
 				diffConfig: func(urn resource.URN, olds, news resource.PropertyMap,
@@ -536,7 +467,7 @@ func TestCRUDPreview(t *testing.T) {
 					// Always reuquire replacement.
 					return plugin.DiffResult{ReplaceKeys: []resource.PropertyKey{"id"}}, nil
 				},
-				config: func(inputs resource.PropertyMap) error {
+				config: func(inputs property.Map) error {
 					return nil
 				},
 			}, nil
@@ -544,7 +475,7 @@ func TestCRUDPreview(t *testing.T) {
 	}
 	host := newPluginHost(t, loaders)
 
-	r := NewRegistry(host, true, nil)
+	r := NewRegistry(newTestContext(host), true, nil)
 	require.NotNil(t, r)
 
 	for _, old := range olds {
@@ -564,7 +495,7 @@ func TestCRUDPreview(t *testing.T) {
 		assert.True(t, ok)
 		require.NotNil(t, p)
 
-		assert.Equal(t, providers.GetProviderPackage(old.Type), p.Pkg())
+		assert.Equal(t, providers.GetProviderPackage(old.Type), p.(*testProvider).pkg)
 	}
 
 	// Create a new provider for each package.
@@ -679,7 +610,7 @@ func TestCRUDNoProviders(t *testing.T) {
 
 	host := newPluginHost(t, []*providerLoader{})
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 	require.NotNil(t, r)
 
 	typ := providers.MakeProviderType("pkgA")
@@ -705,7 +636,7 @@ func TestCRUDWrongPackage(t *testing.T) {
 	}
 	host := newPluginHost(t, loaders)
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 	require.NotNil(t, r)
 
 	typ := providers.MakeProviderType("pkgA")
@@ -731,7 +662,7 @@ func TestCRUDWrongVersion(t *testing.T) {
 	}
 	host := newPluginHost(t, loaders)
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 	require.NotNil(t, r)
 
 	typ := providers.MakeProviderType("pkgA")
@@ -757,7 +688,7 @@ func TestCRUDBadVersionNotString(t *testing.T) {
 	}
 	host := newPluginHost(t, loaders)
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 	require.NotNil(t, r)
 
 	typ := providers.MakeProviderType("pkgA")
@@ -784,7 +715,7 @@ func TestCRUDBadVersion(t *testing.T) {
 	}
 	host := newPluginHost(t, loaders)
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 	require.NotNil(t, r)
 
 	typ := providers.MakeProviderType("pkgA")
@@ -803,7 +734,6 @@ func TestCRUDBadVersion(t *testing.T) {
 	assert.Nil(t, check.Properties)
 }
 
-//nolint:paralleltest
 func TestLoadProvider_missingError(t *testing.T) {
 	var count int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -830,7 +760,7 @@ func TestLoadProvider_missingError(t *testing.T) {
 		_, err := loadProvider(
 			t.Context(),
 			"myplugin", &version, srv.URL,
-			nil, host, nil /* builtins */, nil)
+			nil, newTestContext(host), nil /* builtins */, nil)
 		assert.ErrorContains(t, err,
 			"no resource plugin 'pulumi-resource-myplugin' found in the workspace at version v1.2.3")
 		assert.Equal(t, 0, count)
@@ -842,7 +772,7 @@ func TestLoadProvider_missingError(t *testing.T) {
 		_, err := loadProvider(
 			t.Context(),
 			"myplugin", &version, srv.URL,
-			nil, host, nil /* builtins */, nil)
+			nil, newTestContext(host), nil /* builtins */, nil)
 		assert.ErrorContains(t, err,
 			"Could not automatically download and install resource plugin 'pulumi-resource-myplugin' at version v1.2.3")
 		assert.ErrorContains(t, err,
@@ -862,13 +792,13 @@ func TestConcurrentRegistryUsage(t *testing.T) {
 	}
 	host := newPluginHost(t, loaders)
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 	require.NotNil(t, r)
 
 	// We're going to create a few thousand providers in parallel, registering a load of aliases for each of
 	// them.
 	var wg sync.WaitGroup
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -876,7 +806,7 @@ func TestConcurrentRegistryUsage(t *testing.T) {
 			typ := providers.MakeProviderType("pkgA")
 			providerURN := resource.NewURN("test", "test", "", typ, fmt.Sprintf("p%d", i))
 
-			for j := 0; j < 1000; j++ {
+			for j := range 1000 {
 				aliasURN := resource.NewURN("test", "test", "", typ, fmt.Sprintf("p%d_%d", i, j))
 				r.RegisterAlias(providerURN, aliasURN)
 			}
@@ -906,11 +836,6 @@ func TestRegistry(t *testing.T) {
 		assert.Nil(t, r.Close())
 		// Ensure idempotent.
 		assert.Nil(t, r.Close())
-	})
-	t.Run("Pkg", func(t *testing.T) {
-		t.Parallel()
-		r := &Registry{}
-		assert.Equal(t, tokens.Package("pulumi"), r.Pkg())
 	})
 	t.Run("GetSchema", func(t *testing.T) {
 		t.Parallel()
@@ -1092,7 +1017,7 @@ func TestEnvironmentVariableMappings(t *testing.T) {
 		}
 		host := newPluginHost(t, loaders)
 
-		r := NewRegistry(host, false, nil)
+		r := NewRegistry(newTestContext(host), false, nil)
 		require.NotNil(t, r)
 
 		// Same the provider
@@ -1121,7 +1046,7 @@ func TestEnvironmentVariableMappings(t *testing.T) {
 		}
 		host := newPluginHost(t, loaders)
 
-		r := NewRegistry(host, false, nil)
+		r := NewRegistry(newTestContext(host), false, nil)
 		require.NotNil(t, r)
 
 		typ := providers.MakeProviderType(tokens.Package("testPackage"))
@@ -1155,7 +1080,7 @@ func TestEnvironmentVariableMappings(t *testing.T) {
 		}
 		host := newPluginHost(t, loaders)
 
-		r := NewRegistry(host, false, nil)
+		r := NewRegistry(newTestContext(host), false, nil)
 		require.NotNil(t, r)
 
 		typ := providers.MakeProviderType(tokens.Package("testPackage"))
@@ -1192,47 +1117,37 @@ func TestEnvironmentVariableMappings(t *testing.T) {
 	})
 }
 
-// testPluginHostWithEnvCapture is a test host that captures the env passed to Provider()
-type testPluginHostWithEnvCapture struct {
-	testPluginHost
-	capturedEnv env.Env
-}
-
-//nolint:lll
-func (host *testPluginHostWithEnvCapture) Provider(descriptor workspace.PluginDescriptor, e env.Env) (plugin.Provider, error) {
-	host.capturedEnv = e
-	return host.provider(descriptor)
-}
-
 func TestEnvMappingsPassedToHost(t *testing.T) {
 	// Set SOURCE_VAR in the environment so the mapping can be tested
 	t.Setenv("CUSTOM_VAR", "use-this-value")
 
 	// Create a host that captures the environment passed to Provider()
-	customHost := &testPluginHostWithEnvCapture{
-		testPluginHost: testPluginHost{
-			t: t,
-			provider: func(descriptor workspace.PluginDescriptor) (plugin.Provider, error) {
-				return &testProvider{
-					pkg:     tokens.Package(descriptor.Name),
-					version: semver.MustParse("1.0.0"),
-					//nolint:lll
-					checkConfig: func(urn resource.URN, olds, news resource.PropertyMap, allowUnknowns bool) (resource.PropertyMap, []plugin.CheckFailure, error) {
-						return news, nil, nil
-					},
-					//nolint:lll
-					diffConfig: func(urn resource.URN, olds, news resource.PropertyMap, allowUnknowns bool, ignoreChanges []string) (plugin.DiffResult, error) {
-						return plugin.DiffResult{}, nil
-					},
-					config: func(inputs resource.PropertyMap) error {
-						return nil
-					},
-				}, nil
-			},
+	var capturedEnv env.Env
+	customHost := &plugin.MockHost{
+		LogF:       testLogF(t),
+		LogStatusF: testLogF(t),
+		//nolint:lll
+		ProviderF: func(_ *plugin.Context, descriptor workspace.PluginDescriptor, e env.Env) (plugin.Provider, error) {
+			capturedEnv = e
+			return &testProvider{
+				pkg:     tokens.Package(descriptor.Name),
+				version: semver.MustParse("1.0.0"),
+				//nolint:lll
+				checkConfig: func(urn resource.URN, olds, news property.Map, allowUnknowns bool) (property.Map, []plugin.CheckFailure, error) {
+					return news, nil, nil
+				},
+				//nolint:lll
+				diffConfig: func(urn resource.URN, olds, news resource.PropertyMap, allowUnknowns bool, ignoreChanges []string) (plugin.DiffResult, error) {
+					return plugin.DiffResult{}, nil
+				},
+				config: func(inputs property.Map) error {
+					return nil
+				},
+			}, nil
 		},
 	}
 
-	r := NewRegistry(customHost, false, nil)
+	r := NewRegistry(newTestContext(customHost), false, nil)
 	require.NotNil(t, r)
 
 	typ := providers.MakeProviderType(tokens.Package("testPackage"))
@@ -1250,9 +1165,9 @@ func TestEnvMappingsPassedToHost(t *testing.T) {
 	require.NoError(t, err)
 
 	// Verify that an env was passed to the host
-	require.NotNil(t, customHost.capturedEnv, "Environment should be passed to host.Provider()")
+	require.NotNil(t, capturedEnv, "Environment should be passed to host.Provider()")
 
-	store := customHost.capturedEnv.GetStore()
+	store := capturedEnv.GetStore()
 	require.NotNil(t, store, "Environment should have a store")
 
 	targetValue, ok := store.Raw("PROVIDER_VAR")
@@ -1299,8 +1214,8 @@ func TestSameUpdateRace_UpdateFirst(t *testing.T) {
 					pkg:     "pkgA",
 					version: semver.MustParse("1.0.0"),
 					checkConfig: func(
-						urn resource.URN, olds, news resource.PropertyMap, allowUnknowns bool,
-					) (resource.PropertyMap, []plugin.CheckFailure, error) {
+						urn resource.URN, olds, news property.Map, allowUnknowns bool,
+					) (property.Map, []plugin.CheckFailure, error) {
 						return news, nil, nil
 					},
 					diffConfig: func(
@@ -1308,7 +1223,7 @@ func TestSameUpdateRace_UpdateFirst(t *testing.T) {
 					) (plugin.DiffResult, error) {
 						return plugin.DiffResult{Changes: plugin.DiffSome}, nil
 					},
-					config: func(resource.PropertyMap) error { return nil },
+					config: func(property.Map) error { return nil },
 				},
 			}
 			providersMu.Lock()
@@ -1319,7 +1234,7 @@ func TestSameUpdateRace_UpdateFirst(t *testing.T) {
 	}
 	host := newPluginHost(t, []*providerLoader{loader})
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 
 	urn := resource.NewURN("test", "test", "", providers.MakeProviderType("pkgA"), "default")
 	id := resource.ID("id1")
@@ -1387,8 +1302,8 @@ func TestSameUpdateRace_SameFirst(t *testing.T) {
 					pkg:     "pkgA",
 					version: semver.MustParse("1.0.0"),
 					checkConfig: func(
-						urn resource.URN, olds, news resource.PropertyMap, allowUnknowns bool,
-					) (resource.PropertyMap, []plugin.CheckFailure, error) {
+						urn resource.URN, olds, news property.Map, allowUnknowns bool,
+					) (property.Map, []plugin.CheckFailure, error) {
 						return news, nil, nil
 					},
 					diffConfig: func(
@@ -1396,7 +1311,7 @@ func TestSameUpdateRace_SameFirst(t *testing.T) {
 					) (plugin.DiffResult, error) {
 						return plugin.DiffResult{Changes: plugin.DiffSome}, nil
 					},
-					config: func(resource.PropertyMap) error { return nil },
+					config: func(property.Map) error { return nil },
 				},
 			}
 			providersMu.Lock()
@@ -1407,7 +1322,7 @@ func TestSameUpdateRace_SameFirst(t *testing.T) {
 	}
 	host := newPluginHost(t, []*providerLoader{loader})
 
-	r := NewRegistry(host, false, nil)
+	r := NewRegistry(newTestContext(host), false, nil)
 
 	urn := resource.NewURN("test", "test", "", providers.MakeProviderType("pkgA"), "default")
 	id := resource.ID("id1")
@@ -1472,7 +1387,7 @@ func TestSameUpdateRace_Concurrent(t *testing.T) {
 	t.Parallel()
 
 	// Run the test multiple times to increase chance of hitting race conditions.
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		func() {
 			// Create a loader that returns closable providers so we can track closes.
 			var createdProviders []*closableTestProvider
@@ -1486,8 +1401,8 @@ func TestSameUpdateRace_Concurrent(t *testing.T) {
 							pkg:     "pkgA",
 							version: semver.MustParse("1.0.0"),
 							checkConfig: func(
-								urn resource.URN, olds, news resource.PropertyMap, allowUnknowns bool,
-							) (resource.PropertyMap, []plugin.CheckFailure, error) {
+								urn resource.URN, olds, news property.Map, allowUnknowns bool,
+							) (property.Map, []plugin.CheckFailure, error) {
 								return news, nil, nil
 							},
 							diffConfig: func(
@@ -1495,7 +1410,7 @@ func TestSameUpdateRace_Concurrent(t *testing.T) {
 							) (plugin.DiffResult, error) {
 								return plugin.DiffResult{Changes: plugin.DiffSome}, nil
 							},
-							config: func(resource.PropertyMap) error { return nil },
+							config: func(property.Map) error { return nil },
 						},
 					}
 					providersMu.Lock()
@@ -1506,7 +1421,7 @@ func TestSameUpdateRace_Concurrent(t *testing.T) {
 			}
 			host := newPluginHost(t, []*providerLoader{loader})
 
-			r := NewRegistry(host, false, nil)
+			r := NewRegistry(newTestContext(host), false, nil)
 
 			urn := resource.NewURN("test", "test", "", providers.MakeProviderType("pkgA"), "default")
 			id := resource.ID("id1")

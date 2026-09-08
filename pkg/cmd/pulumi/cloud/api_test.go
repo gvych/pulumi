@@ -21,6 +21,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -29,6 +31,7 @@ import (
 
 	"github.com/pulumi/pulumi/pkg/v3/backend/httpstate/client"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/cmdutil"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
 // TestResolveBindings_FieldFillsPathParam covers the core bug fix:
@@ -150,8 +153,8 @@ func TestResolveBindings_MissingParamErrorSuggestsFlag(t *testing.T) {
 	}
 	_, _, err := resolveBindings(mr, nil, nil)
 	require.Error(t, err)
-	var apiErr *APIError
-	require.True(t, errors.As(err, &apiErr))
+	apiErr, ok := errors.AsType[*APIError](err)
+	require.True(t, ok)
 	assert.Equal(t, ErrMissingContext, apiErr.Envelope.Error.Code)
 	joined := strings.Join(apiErr.Envelope.Error.Suggestions, "|")
 	assert.Contains(t, joined, "-F poolId=")
@@ -172,17 +175,57 @@ func TestResolveBindings_NullFieldRejected(t *testing.T) {
 	}
 	_, _, err := resolveBindings(mr, fields, nil)
 	require.Error(t, err)
-	var apiErr *APIError
-	require.True(t, errors.As(err, &apiErr))
+	apiErr, ok := errors.AsType[*APIError](err)
+	require.True(t, ok)
 	assert.Equal(t, ErrInvalidFlags, apiErr.Envelope.Error.Code)
 }
 
-// TestNegotiateAccept_Default uses the op's declared primary response content type.
-func TestNegotiateAccept_Default(t *testing.T) {
+// TestNegotiateAccept_DefaultPrefersMarkdownWithFallback pins the fallback
+// chain that protects against a 406 when the server can't produce markdown.
+func TestNegotiateAccept_DefaultPrefersMarkdownWithFallback(t *testing.T) {
 	t.Parallel()
 	op := &Operation{
 		ResponseContentType: "application/json",
 		SuccessContentTypes: []string{"application/json", "text/markdown"},
+	}
+	got, err := negotiateAccept(op, "")
+	require.NoError(t, err)
+	assert.Equal(t, "text/markdown, application/json", got)
+}
+
+// TestNegotiateAccept_DefaultPrefersMarkdownFallbacksInSpecOrder pins
+// spec order as the fallback ordering.
+func TestNegotiateAccept_DefaultPrefersMarkdownFallbacksInSpecOrder(t *testing.T) {
+	t.Parallel()
+	op := &Operation{
+		ResponseContentType: "application/json",
+		SuccessContentTypes: []string{"application/json", "text/markdown", "application/x-yaml"},
+	}
+	got, err := negotiateAccept(op, "")
+	require.NoError(t, err)
+	assert.Equal(t, "text/markdown, application/json, application/x-yaml", got)
+}
+
+// TestNegotiateAccept_DefaultMarkdownOnly pins that no redundant fallback is
+// appended when markdown is the sole declared type.
+func TestNegotiateAccept_DefaultMarkdownOnly(t *testing.T) {
+	t.Parallel()
+	op := &Operation{
+		ResponseContentType: "text/markdown",
+		SuccessContentTypes: []string{"text/markdown"},
+	}
+	got, err := negotiateAccept(op, "")
+	require.NoError(t, err)
+	assert.Equal(t, "text/markdown", got)
+}
+
+// TestNegotiateAccept_DefaultFallsBackToJSON pins that ops without markdown
+// keep the existing default.
+func TestNegotiateAccept_DefaultFallsBackToJSON(t *testing.T) {
+	t.Parallel()
+	op := &Operation{
+		ResponseContentType: "application/json",
+		SuccessContentTypes: []string{"application/json"},
 	}
 	got, err := negotiateAccept(op, "")
 	require.NoError(t, err)
@@ -217,21 +260,169 @@ func TestNegotiateAccept_MarkdownNotDeclared(t *testing.T) {
 	}
 	_, err := negotiateAccept(op, "markdown")
 	require.Error(t, err)
-	var apiErr *APIError
-	require.True(t, errors.As(err, &apiErr))
+	apiErr, ok := errors.AsType[*APIError](err)
+	require.True(t, ok)
 	assert.Equal(t, ErrInvalidFlags, apiErr.Envelope.Error.Code)
 	joined := strings.Join(apiErr.Envelope.Error.Suggestions, "|")
 	assert.Contains(t, joined, "application/json")
 }
 
-// TestNegotiateAccept_InvalidValue rejects unknown --format values.
+// TestNegotiateAccept_InvalidValue rejects unknown --output values.
 func TestNegotiateAccept_InvalidValue(t *testing.T) {
 	t.Parallel()
 	_, err := negotiateAccept(&Operation{}, "yaml")
 	require.Error(t, err)
-	var apiErr *APIError
-	require.True(t, errors.As(err, &apiErr))
+	apiErr, ok := errors.AsType[*APIError](err)
+	require.True(t, ok)
 	assert.Equal(t, ErrInvalidFlags, apiErr.Envelope.Error.Code)
+}
+
+func TestOpDeclaresQueryParam(t *testing.T) {
+	t.Parallel()
+	op := &Operation{Params: []ParamSpec{
+		{Name: "id", In: "path"},
+		{Name: "lang", In: "query"},
+		{Name: "os", In: "query"},
+	}}
+	assert.True(t, opDeclaresQueryParam(op, "lang"))
+	assert.True(t, opDeclaresQueryParam(op, "os"))
+	assert.False(t, opDeclaresQueryParam(op, "id"), "path param must not count")
+	assert.False(t, opDeclaresQueryParam(op, "unknown"))
+	assert.False(t, opDeclaresQueryParam(nil, "lang"))
+}
+
+func rctxWithRuntime(name string) *ResolvedContext {
+	return &ResolvedContext{
+		Project: &workspace.Project{
+			Runtime: workspace.NewProjectRuntimeInfo(name, nil),
+		},
+	}
+}
+
+func TestContextQueryValues(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil rctx returns nil", func(t *testing.T) {
+		t.Parallel()
+		assert.Nil(t, contextQueryValues(nil))
+	})
+
+	t.Run("nodejs runtime maps to typescript", func(t *testing.T) {
+		t.Parallel()
+		got := contextQueryValues(rctxWithRuntime("nodejs"))
+		assert.Equal(t, "typescript", got["lang"])
+	})
+
+	t.Run("dotnet runtime maps to csharp", func(t *testing.T) {
+		t.Parallel()
+		got := contextQueryValues(rctxWithRuntime("dotnet"))
+		assert.Equal(t, "csharp", got["lang"])
+	})
+
+	t.Run("go/python/yaml/java pass through", func(t *testing.T) {
+		t.Parallel()
+		for _, rt := range []string{"go", "python", "yaml", "java"} {
+			got := contextQueryValues(rctxWithRuntime(rt))
+			assert.Equal(t, rt, got["lang"], "runtime %q", rt)
+		}
+	})
+
+	t.Run("unknown runtime omits lang", func(t *testing.T) {
+		t.Parallel()
+		got := contextQueryValues(rctxWithRuntime("brainfuck"))
+		assert.NotContains(t, got, "lang")
+	})
+
+	t.Run("rctx without project omits lang", func(t *testing.T) {
+		t.Parallel()
+		got := contextQueryValues(&ResolvedContext{})
+		assert.NotContains(t, got, "lang")
+	})
+
+	t.Run("os reflects host platform", func(t *testing.T) {
+		t.Parallel()
+		got := contextQueryValues(&ResolvedContext{})
+		switch runtime.GOOS {
+		case "darwin":
+			assert.Equal(t, "macos", got["os"])
+		case "linux", "windows":
+			assert.Equal(t, runtime.GOOS, got["os"])
+		default:
+			assert.NotContains(t, got, "os", "unsupported OS should be omitted")
+		}
+	})
+}
+
+func TestInjectContextQueryParams(t *testing.T) {
+	t.Parallel()
+
+	rctx := rctxWithRuntime("nodejs")
+
+	t.Run("declared and unset is injected", func(t *testing.T) {
+		t.Parallel()
+		op := &Operation{Params: []ParamSpec{{Name: "lang", In: "query"}}}
+		extras := url.Values{}
+		injectContextQueryParams(op, "GET", "", rctx, extras)
+		assert.Equal(t, "typescript", extras.Get("lang"))
+	})
+
+	t.Run("not declared is skipped", func(t *testing.T) {
+		t.Parallel()
+		op := &Operation{}
+		extras := url.Values{}
+		injectContextQueryParams(op, "GET", "", rctx, extras)
+		assert.Empty(t, extras)
+	})
+
+	t.Run("value in extras wins over auto-inject", func(t *testing.T) {
+		t.Parallel()
+		op := &Operation{Params: []ParamSpec{{Name: "lang", In: "query"}}}
+		extras := url.Values{"lang": {"go"}}
+		injectContextQueryParams(op, "GET", "", rctx, extras)
+		assert.Equal(t, []string{"go"}, extras["lang"])
+	})
+
+	t.Run("value in raw query wins over auto-inject", func(t *testing.T) {
+		t.Parallel()
+		op := &Operation{Params: []ParamSpec{{Name: "lang", In: "query"}}}
+		extras := url.Values{}
+		injectContextQueryParams(op, "GET", "lang=go", rctx, extras)
+		assert.False(t, extras.Has("lang"), "must not duplicate when raw query already sets it")
+	})
+
+	t.Run("raw query with unrelated key does not block injection", func(t *testing.T) {
+		t.Parallel()
+		op := &Operation{Params: []ParamSpec{{Name: "lang", In: "query"}}}
+		extras := url.Values{}
+		injectContextQueryParams(op, "GET", "filter=foo", rctx, extras)
+		assert.Equal(t, "typescript", extras.Get("lang"))
+	})
+
+	t.Run("non-GET/HEAD methods are no-ops", func(t *testing.T) {
+		t.Parallel()
+		op := &Operation{Params: []ParamSpec{{Name: "lang", In: "query"}}}
+		for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+			extras := url.Values{}
+			injectContextQueryParams(op, method, "", rctx, extras)
+			assert.Empty(t, extras, "method %s must not trigger injection", method)
+		}
+	})
+
+	t.Run("HEAD behaves like GET", func(t *testing.T) {
+		t.Parallel()
+		op := &Operation{Params: []ParamSpec{{Name: "lang", In: "query"}}}
+		extras := url.Values{}
+		injectContextQueryParams(op, "HEAD", "", rctx, extras)
+		assert.Equal(t, "typescript", extras.Get("lang"))
+	})
+
+	t.Run("nil rctx is a no-op", func(t *testing.T) {
+		t.Parallel()
+		op := &Operation{Params: []ParamSpec{{Name: "lang", In: "query"}}}
+		extras := url.Values{}
+		injectContextQueryParams(op, "GET", "", nil, extras)
+		assert.Empty(t, extras)
+	})
 }
 
 // TestResolveBindings_FieldValueStringification covers the non-string
@@ -304,6 +495,45 @@ func TestRawCall_ForwardsUserHeaders(t *testing.T) {
 		"Authorization must stay pinned to the resolved token")
 }
 
+// TestRawCall_RepeatedHeadersAccumulate is a regression test for
+// https://github.com/pulumi/pulumi/issues/23126: `-H`/`--header` is
+// documented as repeatable, but buildAPIHeaders used http.Header.Set for
+// every occurrence, so each repeated value for the same header name
+// silently discarded the one before it and only the last survived on the
+// wire. Repeated occurrences of the same name must accumulate instead,
+// matching `curl -H ... -H ...` and `gh api -H ... -H ...`. The first
+// user-supplied occurrence of a name must still replace an encoder default
+// (Accept/Content-Type) rather than being appended alongside it.
+func TestRawCall_RepeatedHeadersAccumulate(t *testing.T) {
+	t.Parallel()
+	var received http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Clone()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	apiClient := client.NewClient(srv.URL, "my-token", false, nil)
+	hdrs := []ParsedHeader{
+		{Name: "X-Foo", Value: "a"},
+		{Name: "X-Foo", Value: "b"},
+		// Repeated user-supplied Content-Type: the first occurrence must
+		// replace the encoder default, the second must accumulate alongside
+		// it rather than either being dropped or the default lingering.
+		{Name: "Content-Type", Value: "text/plain"},
+		{Name: "Content-Type", Value: "application/x-yaml"},
+	}
+	resp, err := apiClient.RawCall(t.Context(), http.MethodGet, "/echo", nil, nil,
+		buildAPIHeaders("application/json", "application/json", hdrs), false)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	assert.Equal(t, []string{"a", "b"}, received.Values("X-Foo"),
+		"repeated -H values for the same header name must all reach the wire")
+	assert.Equal(t, []string{"text/plain", "application/x-yaml"}, received.Values("Content-Type"),
+		"repeated user Content-Type values must accumulate without the encoder default lingering")
+}
+
 // TestValidateFlagCombos_BodyAndInputMutuallyExclusive pins the user-visible
 // error when both --body and --input are set.
 func TestValidateFlagCombos_BodyAndInputMutuallyExclusive(t *testing.T) {
@@ -314,8 +544,8 @@ func TestValidateFlagCombos_BodyAndInputMutuallyExclusive(t *testing.T) {
 		input:           "payload.json",
 	})
 	require.Error(t, err)
-	var apiErr *APIError
-	require.True(t, errors.As(err, &apiErr))
+	apiErr, ok := errors.AsType[*APIError](err)
+	require.True(t, ok)
 	assert.Equal(t, ErrInvalidFlags, apiErr.Envelope.Error.Code)
 	assert.Equal(t, cmdutil.ExitConfigurationError, apiErr.ExitCode)
 }
@@ -332,8 +562,8 @@ func TestValidateFlagCombos_SilentAndVerboseMutuallyExclusive(t *testing.T) {
 		verbose:         true,
 	})
 	require.Error(t, err)
-	var apiErr *APIError
-	require.True(t, errors.As(err, &apiErr))
+	apiErr, ok := errors.AsType[*APIError](err)
+	require.True(t, ok)
 	assert.Equal(t, ErrInvalidFlags, apiErr.Envelope.Error.Code)
 	assert.Equal(t, cmdutil.ExitConfigurationError, apiErr.ExitCode)
 }
@@ -589,16 +819,16 @@ func TestHandleResponse(t *testing.T) {
 		err := handleResponse(&buf, io.Discard, newResp(500, "application/json", `{"code":500}`),
 			&apiCommand{silent: true})
 		require.Error(t, err)
-		var apiErr *APIError
-		require.True(t, errors.As(err, &apiErr))
+		apiErr, ok := errors.AsType[*APIError](err)
+		require.True(t, ok)
 		assert.Equal(t, cmdutil.ExitCodeError, apiErr.ExitCode)
 	})
 	t.Run("4xx_returns_apierror", func(t *testing.T) {
 		t.Parallel()
 		err := handleResponse(io.Discard, io.Discard, newResp(404, "application/json", `{"code":404}`), &apiCommand{})
 		require.Error(t, err)
-		var apiErr *APIError
-		require.True(t, errors.As(err, &apiErr))
+		apiErr, ok := errors.AsType[*APIError](err)
+		require.True(t, ok)
 		assert.Equal(t, cmdutil.ExitCodeError, apiErr.ExitCode)
 		assert.Equal(t, ErrHTTP4xx, apiErr.Envelope.Error.Code)
 	})
@@ -606,8 +836,8 @@ func TestHandleResponse(t *testing.T) {
 		t.Parallel()
 		err := handleResponse(io.Discard, io.Discard, newResp(401, "application/json", `{"code":401}`), &apiCommand{})
 		require.Error(t, err)
-		var apiErr *APIError
-		require.True(t, errors.As(err, &apiErr))
+		apiErr, ok := errors.AsType[*APIError](err)
+		require.True(t, ok)
 		assert.Equal(t, cmdutil.ExitAuthenticationError, apiErr.ExitCode)
 	})
 }

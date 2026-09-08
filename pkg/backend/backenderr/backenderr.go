@@ -19,7 +19,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/pulumi/pulumi/sdk/v3/go/common/registry"
+	"github.com/pulumi/pulumi/pkg/v3/registry"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/env"
 )
 
@@ -30,6 +30,9 @@ var (
 	// ErrLoginRequired is returned when a command requires logging in.
 	ErrLoginRequired LoginRequiredError
 	ErrForbidden     ForbiddenError
+	// ErrNonInteractiveRequiresYes is returned when a command is run
+	// non-interactively without --yes.
+	ErrNonInteractiveRequiresYes NonInteractiveRequiresYesError
 )
 
 // StackNotFoundError is returned when a named stack cannot be found in the backend.
@@ -252,7 +255,8 @@ func (LoginRequiredError) Is(other error) bool {
 // authorization failure (login required, forbidden, or a missing env var
 // required for non-interactive auth).
 func IsAuthError(err error) bool {
-	return errors.As(err, &LoginRequiredError{}) ||
-		errors.As(err, &ForbiddenError{}) ||
-		errors.As(err, &MissingEnvVarForNonInteractiveError{})
+	_, isLoginRequired := errors.AsType[LoginRequiredError](err)
+	_, isForbidden := errors.AsType[ForbiddenError](err)
+	_, isMissingEnvVar := errors.AsType[MissingEnvVarForNonInteractiveError](err)
+	return isLoginRequired || isForbidden || isMissingEnvVar
 }

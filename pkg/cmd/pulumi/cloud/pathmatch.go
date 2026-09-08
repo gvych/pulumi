@@ -77,7 +77,7 @@ func MatchByOperationID(idx *Index, id string) (*MatchResult, error) {
 		return nil, NewAPIError(cmdutil.ExitCodeError, ErrNoMatch,
 			"no operation with ID "+id).
 			WithSuggestions(
-				"run 'pulumi cloud api list' to see available endpoints",
+				"run 'pulumi api list' to see available endpoints",
 				"operation IDs are case-insensitive but must match exactly otherwise",
 			)
 	}
@@ -95,6 +95,7 @@ func MatchByOperationID(idx *Index, id string) (*MatchResult, error) {
 	op := matches[0]
 	mr, err := MatchPath(idx, op.Method, op.Path)
 	if err != nil {
+		op.ensureSchemas()
 		return &MatchResult{Op: op, Bindings: map[string]Binding{}}, nil
 	}
 	return mr, nil
@@ -142,18 +143,19 @@ func MatchPath(idx *Index, method, userPath string) (*MatchResult, error) {
 		if idx.router.Match(req, &rm) {
 			op := idx.ByKey[rm.Route.GetName()]
 			if op != nil {
+				op.ensureSchemas()
 				return &MatchResult{Op: op, Bindings: varsToBindings(rm.Vars)}, nil
 			}
 		}
 	}
 
 	suggestions := []string{
-		"run 'pulumi cloud api list' to see available endpoints",
+		"run 'pulumi api list' to see available endpoints",
 		"check the method with -X / --method",
 	}
 	if looksLikeOperationID(userPath) {
 		suggestions = append([]string{
-			"if you meant an operation ID, try 'pulumi cloud api describe " + userPath + "'",
+			"if you meant an operation ID, try 'pulumi api describe " + userPath + "'",
 		}, suggestions...)
 	}
 	return nil, NewAPIError(cmdutil.ExitCodeError, ErrNoMatch,
@@ -168,11 +170,8 @@ func MatchPath(idx *Index, method, userPath string) (*MatchResult, error) {
 func compareOps(a, b *Operation) int {
 	asegs := splitSegments(a.Path)
 	bsegs := splitSegments(b.Path)
-	n := len(asegs)
-	if len(bsegs) < n {
-		n = len(bsegs)
-	}
-	for i := 0; i < n; i++ {
+	n := min(len(bsegs), len(asegs))
+	for i := range n {
 		ah, bh := isTemplateSegment(asegs[i]), isTemplateSegment(bsegs[i])
 		if ah != bh {
 			if !ah {

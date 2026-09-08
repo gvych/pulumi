@@ -31,6 +31,7 @@ import (
 	"github.com/pulumi/pulumi/pkg/v3/backend/httpstate"
 	"github.com/pulumi/pulumi/pkg/v3/backend/secrets"
 	"github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/autonaming"
+	cmdBackend "github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/backend"
 	cmdConfig "github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/config"
 	"github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/metadata"
 	cmdStack "github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/stack"
@@ -67,8 +68,6 @@ type Pulumi struct {
 	Cwd string
 	// Workspace is used to read the project file from the working directory.
 	Workspace pkgWorkspace.Context
-	// Backend is the (cloud) backend used to resolve stacks and execute operations.
-	Backend backend.Backend
 	// Sink, when non-nil, receives structured events that power the Neo TUI's
 	// live preview/up block. See PulumiSink for the callback surface. All
 	// fields are optional: a nil callback on any one method is silently skipped.
@@ -102,24 +101,20 @@ type PulumiSink struct {
 	OnEnd func(toolName, err string, counts display.ResourceChanges, elapsed string)
 }
 
-// NewPulumi creates a Pulumi handler sandboxed under cwd. The workspace and backend
-// are captured at construction so tests can inject fakes. Sink may be nil when
-// running outside the interactive TUI (non-interactive mode); in that case progress
-// is silently dropped and the final result is still returned to the caller.
-func NewPulumi(cwd string, ws pkgWorkspace.Context, be backend.Backend,
-	sink *PulumiSink,
-) (*Pulumi, error) {
+// NewPulumi creates a Pulumi handler sandboxed under cwd. The workspace is captured
+// at construction so tests can inject a fake; the backend is resolved fresh on each
+// tool call (see run). Sink may be nil when running outside the interactive TUI
+// (non-interactive mode); in that case progress is silently dropped and the final
+// result is still returned to the caller.
+func NewPulumi(cwd string, ws pkgWorkspace.Context, sink *PulumiSink) (*Pulumi, error) {
 	if ws == nil {
 		return nil, errors.New("workspace is required")
-	}
-	if be == nil {
-		return nil, errors.New("backend is required")
 	}
 	abs, err := canonicalRoot(cwd)
 	if err != nil {
 		return nil, fmt.Errorf("resolving pulumi cwd: %w", err)
 	}
-	return &Pulumi{Cwd: abs, Workspace: ws, Backend: be, Sink: sink}, nil
+	return &Pulumi{Cwd: abs, Workspace: ws, Sink: sink}, nil
 }
 
 // pulumiArgs matches pulumi-service:cmd/agents/src/agents_py/mcp/pulumi_mcp.py's
@@ -198,22 +193,22 @@ func (p *Pulumi) Invoke(ctx context.Context, method string, args json.RawMessage
 
 func (p *Pulumi) run(ctx context.Context, a pulumiArgs, isPreview bool) (pulumiResult, error) {
 	if a.StackName == "" {
-		return pulumiResult{}, errors.New("stack_name is required")
+		return failedResult(a, "", errors.New("stack_name is required"))
 	}
 	if a.LocalPulumiDir == "" {
-		return pulumiResult{}, errors.New("local_pulumi_dir is required")
+		return failedResult(a, "", errors.New("local_pulumi_dir is required"))
 	}
 	if !filepath.IsAbs(a.LocalPulumiDir) {
-		return pulumiResult{}, errors.New("local_pulumi_dir must be an absolute path")
+		return failedResult(a, "", errors.New("local_pulumi_dir must be an absolute path"))
 	}
 
 	// Confine local_pulumi_dir to the Session sandbox.
 	dir, err := resolveUnderRoots([]string{p.Cwd}, a.LocalPulumiDir, false)
 	if err != nil {
-		return pulumiResult{}, err
+		return failedResult(a, "", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "Pulumi.yaml")); err != nil {
-		return pulumiResult{}, fmt.Errorf("local_pulumi_dir %q: Pulumi.yaml not found", a.LocalPulumiDir)
+		return failedResult(a, "", fmt.Errorf("local_pulumi_dir %q: Pulumi.yaml not found", a.LocalPulumiDir))
 	}
 
 	// Apply environment variables for the engine run. We snapshot and restore the
@@ -225,53 +220,65 @@ func (p *Pulumi) run(ctx context.Context, a pulumiArgs, isPreview bool) (pulumiR
 	// cmdStack.LoadProjectStack (called via GetStackConfiguration below) walks up
 	// from os.Getwd() to find Pulumi.<stack>.yaml, so we chdir into the project
 	// directory for the duration of the call. The engine itself derives its own
-	// working directory from op.Root and doesn't depend on cwd. Session.runBatch
-	// dispatches tool calls serially so we don't lock here, but os.Chdir is
-	// process-global — concurrent callers from outside the Session would race.
+	// working directory from op.Root and doesn't depend on cwd. The Session runs
+	// tool calls serially so we don't lock here, but os.Chdir is process-global —
+	// concurrent callers from outside the Session would race.
 	prevDir, err := os.Getwd()
 	if err != nil {
-		return pulumiResult{}, fmt.Errorf("recording working directory: %w", err)
+		return failedResult(a, "", fmt.Errorf("recording working directory: %w", err))
 	}
 	if err := os.Chdir(dir); err != nil {
-		return pulumiResult{}, fmt.Errorf("chdir %q: %w", dir, err)
+		return failedResult(a, "", fmt.Errorf("chdir %q: %w", dir, err))
 	}
 	defer func() { _ = os.Chdir(prevDir) }()
 
-	proj, root, err := p.Workspace.ReadProject()
+	proj, root, err := p.Workspace.ReadProject("")
 	if err != nil {
-		return pulumiResult{}, fmt.Errorf("reading project: %w", err)
+		return failedResult(a, "", fmt.Errorf("reading project: %w", err))
 	}
 
-	stackRef, err := p.Backend.ParseStackReference(a.StackName)
+	// Resolve the backend fresh per tool call, the same way `pulumi preview`/`pulumi up`
+	// do (stack.RequireStack -> cmdBackend.CurrentBackend -> Login). Reusing the backend
+	// frozen at `pulumi neo` startup would pin the access token resolved back then, so the
+	// tool could authenticate — and decrypt service-managed secrets — as a different
+	// identity than the user's own `pulumi preview`. Resolving here, after applyEnvVars and
+	// the chdir into the project dir, keeps the two paths in lockstep.
+	be, err := cmdBackend.CurrentBackend(
+		ctx, p.Workspace, cmdBackend.DefaultLoginManager, proj, backendDisplay.Options{Color: colors.Never})
 	if err != nil {
-		return pulumiResult{}, fmt.Errorf("parsing stack reference: %w", err)
+		return failedResult(a, "", fmt.Errorf("resolving backend: %w", err))
 	}
-	s, err := p.Backend.GetStack(ctx, stackRef)
+
+	stackRef, err := be.ParseStackReference(a.StackName)
 	if err != nil {
-		return pulumiResult{}, fmt.Errorf("getting stack: %w", err)
+		return failedResult(a, "", fmt.Errorf("parsing stack reference: %w", err))
+	}
+	s, err := be.GetStack(ctx, stackRef)
+	if err != nil {
+		return failedResult(a, "", fmt.Errorf("getting stack: %w", err))
 	}
 	if s == nil {
-		return pulumiResult{}, fmt.Errorf("stack %q not found", a.StackName)
+		return failedResult(a, "", fmt.Errorf("stack %q not found", a.StackName))
 	}
 
 	ssml := cmdStack.NewStackSecretsManagerLoaderFromEnv()
-	cfg, sm, err := cmdConfig.GetStackConfiguration(ctx, cmdutil.Diag(), ssml, s, proj)
+	cfg, sm, err := cmdConfig.GetStackConfiguration(ctx, cmdutil.Diag(), ssml, s, proj, "", nil)
 	if err != nil {
-		return pulumiResult{}, fmt.Errorf("getting stack configuration: %w", err)
+		return failedResult(a, "", fmt.Errorf("getting stack configuration: %w", err))
 	}
 
 	decrypter := sm.Decrypter()
 	encrypter := sm.Encrypter()
-	if err := workspace.ValidateStackConfigAndApplyProjectConfig(
+	if err := pkgWorkspace.ValidateStackConfigAndApplyProjectConfig(
 		ctx, s.Ref().Name().String(), proj, cfg.Environment, cfg.Config, encrypter, decrypter,
 	); err != nil {
-		return pulumiResult{}, fmt.Errorf("validating stack config: %w", err)
+		return failedResult(a, "", fmt.Errorf("validating stack config: %w", err))
 	}
 
 	autonamer, err := autonaming.ParseAutonamingConfig(
 		autonamingStackContextFor(proj, s), cfg.Config, decrypter)
 	if err != nil {
-		return pulumiResult{}, fmt.Errorf("getting autonaming config: %w", err)
+		return failedResult(a, "", fmt.Errorf("getting autonaming config: %w", err))
 	}
 
 	// Pass nil for flags: GetUpdateMetadata only uses them to record
@@ -279,7 +286,7 @@ func (p *Pulumi) run(ctx context.Context, a pulumiArgs, isPreview bool) (pulumiR
 	m, err := metadata.GetUpdateMetadata("" /*message*/, root,
 		"neo" /*execKind*/, "" /*execAgent*/, false /*updatePlan*/, cfg, nil)
 	if err != nil {
-		return pulumiResult{}, fmt.Errorf("gathering metadata: %w", err)
+		return failedResult(a, "", fmt.Errorf("gathering metadata: %w", err))
 	}
 
 	opts := backend.UpdateOptions{
@@ -304,7 +311,7 @@ func (p *Pulumi) run(ctx context.Context, a pulumiArgs, isPreview bool) (pulumiR
 
 	eventsFile, err := os.CreateTemp("", "pulumi-neo-events-*.ndjson")
 	if err != nil {
-		return pulumiResult{}, fmt.Errorf("creating events file: %w", err)
+		return failedResult(a, "", fmt.Errorf("creating events file: %w", err))
 	}
 	// We deliberately do NOT delete the file on exit — the agent may read it via
 	// the filesystem tool after the handler returns. Callers accept the OS temp-dir
@@ -392,7 +399,11 @@ func (p *Pulumi) run(ctx context.Context, a pulumiArgs, isPreview bool) (pulumiR
 		if isPreview {
 			label = "preview"
 		}
-		return res, fmt.Errorf("pulumi %s: %w", label, runErr)
+		// Prepend the error so the agent sees the reason even when the engine
+		// returned without emitting any DiagEvents (host crash, plugin
+		// discovery, marshalling).
+		res.Logs = fmt.Sprintf("error: pulumi %s: %s\n", label, runErr) + res.Logs
+		return res, errToolFailed
 	}
 	return res, nil
 }
@@ -617,6 +628,8 @@ func (c *ctxOnlyCancellationScope) Close()                   { c.src.Cancel() }
 // the originals remain in place. bubbletea's tea.NewProgram captures a stable
 // reference to the terminal at construction, so this swap does not affect the
 // TUI's rendering; it only catches writes that look up os.Stdout dynamically.
+//
+//nolint:forbidigo
 func silenceStd() func() {
 	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
@@ -644,6 +657,25 @@ func newPulumiResult(proj *workspace.Project, stackRef backend.StackReference, e
 		StackName:   stackRef.Name().String(),
 		EventsFile:  eventsPath,
 	}
+}
+
+// errToolFailed is the sentinel returned by failedResult. Its content is unread:
+// Session.invokeToolCall reads only err != nil to flip IsError.
+var errToolFailed = errors.New("pulumi tool failed")
+
+// failedResult builds the (pulumiResult, error) pair for every failure path in
+// run(). Session.invokeToolCall keeps the handler's value as Content (a zero
+// pulumiResult boxed into any is non-nil because the interface carries a type
+// descriptor, so the err.Error() fallback never fires), so Status and Logs are
+// the only channels through which the failure reason reaches the agent.
+func failedResult(a pulumiArgs, eventsPath string, err error) (pulumiResult, error) {
+	return pulumiResult{
+		Status:      "failed",
+		Logs:        "error: " + err.Error() + "\n",
+		ProjectName: a.ProjectName,
+		StackName:   a.StackName,
+		EventsFile:  eventsPath,
+	}, errToolFailed
 }
 
 // autonamingStackContextFor mirrors operations.autonamingStackContext without pulling in

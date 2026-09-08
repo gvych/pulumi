@@ -27,6 +27,7 @@ import (
 
 	"github.com/pulumi/pulumi/pkg/v3/backend"
 	ptesting "github.com/pulumi/pulumi/sdk/v3/go/common/testing"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/util/agentdetect"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/gitutil"
 )
 
@@ -414,86 +415,9 @@ func TestAddEscMetadataToEnvironment(t *testing.T) {
 	assert.Equal(t, expected, env[backend.StackEnvironments])
 }
 
-func TestDetectAIAgent(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		env  map[string]string
-		want string
-	}{
-		{
-			name: "explicit AI_AGENT wins",
-			env: map[string]string{
-				"AI_AGENT":        "my-agent",
-				"CODEX_THREAD_ID": "thread",
-			},
-			want: "my-agent",
-		},
-		{
-			name: "normalize copilot cli alias",
-			env: map[string]string{
-				"AI_AGENT": "github-copilot-cli",
-			},
-			want: "github-copilot",
-		},
-		{
-			name: "codex",
-			env: map[string]string{
-				"CODEX_THREAD_ID": "thread",
-			},
-			want: "codex",
-		},
-		{
-			name: "cowork beats claude",
-			env: map[string]string{
-				"CLAUDE_CODE_IS_COWORK": "1",
-				"CLAUDE_CODE":           "1",
-			},
-			want: "cowork",
-		},
-		{
-			name: "copilot vars",
-			env: map[string]string{
-				"COPILOT_MODEL": "gpt-5",
-			},
-			want: "github-copilot",
-		},
-		{
-			name: "none",
-			env:  map[string]string{},
-			want: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			getEnv := func(key string) string {
-				return tt.env[key]
-			}
-			assert.Equal(t, tt.want, DetectAIAgent(getEnv))
-		})
-	}
-}
-
 func TestAddExecutionMetadataToEnvironmentDetectsAgent(t *testing.T) {
 	// Don't let agent-detection env vars from the host shell mask CODEX_THREAD_ID.
-	for _, key := range []string{
-		"AI_AGENT",
-		"CURSOR_TRACE_ID", "CURSOR_AGENT",
-		"GEMINI_CLI",
-		"CODEX_SANDBOX", "CODEX_CI", "CODEX_THREAD_ID",
-		"ANTIGRAVITY_AGENT",
-		"AUGMENT_AGENT",
-		"OPENCODE", "OPENCODE_CALLER", "OPENCODE_CLIENT",
-		"CLAUDE_CODE_IS_COWORK",
-		"CLAUDECODE", "CLAUDE_CODE",
-		"REPL_ID",
-		"COPILOT_MODEL", "COPILOT_ALLOW_ALL", "COPILOT_GITHUB_TOKEN",
-		"GOOSE_PROVIDER",
-	} {
+	for _, key := range agentdetect.DetectionEnvVars() {
 		t.Setenv(key, "")
 	}
 	t.Setenv("CODEX_THREAD_ID", "thread")
