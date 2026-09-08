@@ -4188,6 +4188,8 @@ type ConstructRequest_ResourceHooksBinding struct {
 	BeforeDelete  []string               `protobuf:"bytes,5,rep,name=before_delete,json=beforeDelete,proto3" json:"before_delete,omitempty"`
 	AfterDelete   []string               `protobuf:"bytes,6,rep,name=after_delete,json=afterDelete,proto3" json:"after_delete,omitempty"`
 	OnError       []string               `protobuf:"bytes,7,rep,name=on_error,json=onError,proto3" json:"on_error,omitempty"`
+	BeforeRefresh []string               `protobuf:"bytes,8,rep,name=before_refresh,json=beforeRefresh,proto3" json:"before_refresh,omitempty"`
+	AfterRefresh  []string               `protobuf:"bytes,9,rep,name=after_refresh,json=afterRefresh,proto3" json:"after_refresh,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4267,6 +4269,20 @@ func (x *ConstructRequest_ResourceHooksBinding) GetAfterDelete() []string {
 func (x *ConstructRequest_ResourceHooksBinding) GetOnError() []string {
 	if x != nil {
 		return x.OnError
+	}
+	return nil
+}
+
+func (x *ConstructRequest_ResourceHooksBinding) GetBeforeRefresh() []string {
+	if x != nil {
+		return x.BeforeRefresh
+	}
+	return nil
+}
+
+func (x *ConstructRequest_ResourceHooksBinding) GetAfterRefresh() []string {
+	if x != nil {
+		return x.AfterRefresh
 	}
 	return nil
 }
@@ -4593,7 +4609,7 @@ const file_pulumi_provider_proto_rawDesc = "" +
 	"\x17resource_status_address\x18\b \x01(\tR\x15resourceStatusAddress\x122\n" +
 	"\x15resource_status_token\x18\t \x01(\tR\x13resourceStatusToken\x12,\n" +
 	"\told_views\x18\n" +
-	" \x03(\v2\x0f.pulumirpc.ViewR\boldViews\"\xb6\x10\n" +
+	" \x03(\v2\x0f.pulumirpc.ViewR\boldViews\"\x82\x11\n" +
 	"\x10ConstructRequest\x12\x18\n" +
 	"\aproject\x18\x01 \x01(\tR\aproject\x12\x14\n" +
 	"\x05stack\x18\x02 \x01(\tR\x05stack\x12?\n" +
@@ -4640,7 +4656,7 @@ const file_pulumi_provider_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v20.pulumirpc.ConstructRequest.PropertyDependenciesR\x05value:\x028\x01\x1a<\n" +
 	"\x0eProvidersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a\x89\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a\xd5\x02\n" +
 	"\x14ResourceHooksBinding\x12#\n" +
 	"\rbefore_create\x18\x01 \x03(\tR\fbeforeCreate\x12!\n" +
 	"\fafter_create\x18\x02 \x03(\tR\vafterCreate\x12#\n" +
@@ -4648,7 +4664,9 @@ const file_pulumi_provider_proto_rawDesc = "" +
 	"\fafter_update\x18\x04 \x03(\tR\vafterUpdate\x12#\n" +
 	"\rbefore_delete\x18\x05 \x03(\tR\fbeforeDelete\x12!\n" +
 	"\fafter_delete\x18\x06 \x03(\tR\vafterDelete\x12\x19\n" +
-	"\bon_error\x18\a \x03(\tR\aonErrorB\n" +
+	"\bon_error\x18\a \x03(\tR\aonError\x12%\n" +
+	"\x0ebefore_refresh\x18\b \x03(\tR\rbeforeRefresh\x12#\n" +
+	"\rafter_refresh\x18\t \x03(\tR\fafterRefreshB\n" +
 	"\n" +
 	"\b_protectB\x16\n" +
 	"\x14_deleteBeforeReplaceB\x11\n" +

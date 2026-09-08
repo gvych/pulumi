@@ -489,6 +489,14 @@ export namespace RegisterResourceRequest {
         getOnErrorList(): Array<string>;
         setOnErrorList(value: Array<string>): ResourceHooksBinding;
         addOnError(value: string, index?: number): string;
+        clearBeforeRefreshList(): void;
+        getBeforeRefreshList(): Array<string>;
+        setBeforeRefreshList(value: Array<string>): ResourceHooksBinding;
+        addBeforeRefresh(value: string, index?: number): string;
+        clearAfterRefreshList(): void;
+        getAfterRefreshList(): Array<string>;
+        setAfterRefreshList(value: Array<string>): ResourceHooksBinding;
+        addAfterRefresh(value: string, index?: number): string;
 
         serializeBinary(): Uint8Array;
         toObject(includeInstance?: boolean): ResourceHooksBinding.AsObject;
@@ -509,6 +517,8 @@ export namespace RegisterResourceRequest {
             beforeDeleteList: Array<string>,
             afterDeleteList: Array<string>,
             onErrorList: Array<string>,
+            beforeRefreshList: Array<string>,
+            afterRefreshList: Array<string>,
         }
     }
 

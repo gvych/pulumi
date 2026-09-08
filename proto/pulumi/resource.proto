@@ -256,6 +256,8 @@ message RegisterResourceRequest {
         repeated string before_delete = 5;
         repeated string after_delete = 6;
         repeated string on_error = 7;
+        repeated string before_refresh = 8;
+        repeated string after_refresh = 9;
     }
 
     // The resource hooks that should run at certain points in the resource's lifecycle.
