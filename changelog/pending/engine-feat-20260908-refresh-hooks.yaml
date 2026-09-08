@@ -1,0 +1,5 @@
+component: engine
+kind: feat
+body: Add `beforeRefresh` and `afterRefresh` resource hooks that run during refreshes
+    that run the program, such as `pulumi refresh --run-program`
+time: 2026-09-08T11:00:00+00:00

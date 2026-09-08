@@ -1,0 +1,4 @@
+component: sdk/nodejs
+kind: feat
+body: Add `beforeRefresh` and `afterRefresh` resource hook bindings
+time: 2026-09-08T11:00:01+00:00
