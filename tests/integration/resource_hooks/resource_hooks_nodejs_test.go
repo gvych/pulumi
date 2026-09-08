@@ -27,22 +27,33 @@ import (
 
 //nolint:paralleltest // ProgramTest calls t.Parallel()
 func TestNodejsResourceHooks(t *testing.T) {
+	// ProgramTest runs `pulumi refresh` between the step-1 validation and the step-2 edit. With --run-program the
+	// program's beforeRefresh/afterRefresh hooks run during that refresh and write marker files into this directory,
+	// which the step-2 validation checks for since the refresh's own output is not part of the validated events.
+	markerDir := t.TempDir()
+
 	integration.ProgramTest(t, &integration.ProgramTestOptions{
 		Dir:          filepath.Join("nodejs", "step-1"),
 		Dependencies: []string{"@pulumi/pulumi"},
 		LocalProviders: []integration.LocalDependency{
 			{Package: "testprovider", Path: testutil.TestProviderDir(t)},
 		},
-		Quick: true,
+		Quick:                   true,
+		RefreshCommandlineFlags: []string{"--run-program"},
+		Env:                     []string{"REFRESH_HOOK_MARKER_DIR=" + markerDir},
 		ExtraRuntimeValidation: func(t *testing.T, stack integration.RuntimeValidationStackInfo) {
 			testutil.RequirePrinted(t, stack, "info", "beforeCreate was called with length = 10")
 			testutil.RequirePrinted(t, stack, "info", "funComp was called with child")
+			require.NoFileExists(t, filepath.Join(markerDir, "beforeRefresh.txt"))
+			require.NoFileExists(t, filepath.Join(markerDir, "afterRefresh.txt"))
 		},
 		EditDirs: []integration.EditDir{{
 			Additive: true,
 			Dir:      filepath.Join("nodejs", "step-2"),
 			ExtraRuntimeValidation: func(t *testing.T, stack integration.RuntimeValidationStackInfo) {
 				testutil.RequirePrinted(t, stack, "info", "beforeDelete was called with length = 10")
+				require.FileExists(t, filepath.Join(markerDir, "beforeRefresh.txt"))
+				require.FileExists(t, filepath.Join(markerDir, "afterRefresh.txt"))
 			},
 		}},
 	})
