@@ -1147,6 +1147,8 @@ export async function prepareHooks(
         { bindingKey: "afterUpdate", addMethod: "addAfterUpdate" },
         { bindingKey: "beforeDelete", addMethod: "addBeforeDelete" },
         { bindingKey: "afterDelete", addMethod: "addAfterDelete" },
+        { bindingKey: "beforeRefresh", addMethod: "addBeforeRefresh" },
+        { bindingKey: "afterRefresh", addMethod: "addAfterRefresh" },
     ] as const;
     for (const { bindingKey, addMethod } of hookTypes) {
         let i = 0;
@@ -1254,6 +1256,8 @@ export function hookBindingFromProto(
         resourceHooks.afterUpdate = protoBinding.getAfterUpdateList().map((n) => new StubResourceHook(n));
         resourceHooks.beforeDelete = protoBinding.getBeforeDeleteList().map((n) => new StubResourceHook(n));
         resourceHooks.afterDelete = protoBinding.getAfterDeleteList().map((n) => new StubResourceHook(n));
+        resourceHooks.beforeRefresh = protoBinding.getBeforeRefreshList().map((n) => new StubResourceHook(n));
+        resourceHooks.afterRefresh = protoBinding.getAfterRefreshList().map((n) => new StubResourceHook(n));
         resourceHooks.onError = protoBinding.getOnErrorList().map((n) => new StubErrorHook(n));
         return resourceHooks;
     }
